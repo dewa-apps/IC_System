@@ -47,6 +47,7 @@ import { handleFirestoreError, OperationType } from '../utils/firestoreError';
 import { BeritaAcaraPdfInput, exportBeritaAcaraToPdf } from '../utils/beritaAcaraPdf';
 import toast from 'react-hot-toast';
 import {
+  AlertTriangle,
   ArrowDown,
   ArrowLeft,
   ArrowUp,
@@ -183,6 +184,10 @@ function createEmptyDraft(): EditorFormState {
         title: '',
       },
     ],
+    signature_columns: 3,
+    signature_align: 'left',
+    signature_scale: 100,
+    signature_top_spacing: 0,
     summary_mode: 'table',
     summary_tables: [],
     summary_images: [],
@@ -287,6 +292,10 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
   );
   const [isSigningBa, setIsSigningBa] = useState(false);
   const [isSendingSignNotifs, setIsSendingSignNotifs] = useState(false);
+  const [saveConfirmModal, setSaveConfirmModal] = useState<{
+    targetStatus: 'DRAFT' | 'FINAL';
+    signedSigners: BeritaAcaraSigner[];
+  } | null>(null);
 
   // Print / PDF export state
   const [printingFromList, setPrintingFromList] = useState<BeritaAcara | null>(null);
@@ -835,6 +844,10 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
     const canEdit = Boolean(effectiveUid && item.authorId === effectiveUid);
     setDraft({
       ...item,
+      signature_columns: item.signature_columns || 3,
+      signature_align: item.signature_align || 'left',
+      signature_scale: item.signature_scale || 100,
+      signature_top_spacing: item.signature_top_spacing ?? 0,
       sirclo_parties: item.sirclo_parties?.length ? item.sirclo_parties : [],
       external_parties: item.external_parties?.length ? item.external_parties : [],
       signers: item.signers?.length ? item.signers : [],
@@ -880,8 +893,15 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
         if (s.user_email) cleaned.user_email = s.user_email;
         if (s.user_name) cleaned.user_name = s.user_name;
         if (!s.is_certified && s.signature_image) cleaned.signature_image = s.signature_image;
+        if (s.signature_scale !== undefined) cleaned.signature_scale = s.signature_scale;
+        if (s.signature_offset_x !== undefined) cleaned.signature_offset_x = s.signature_offset_x;
+        if (s.signature_offset_y !== undefined) cleaned.signature_offset_y = s.signature_offset_y;
         return cleaned;
       }),
+      signature_columns: item.signature_columns || 3,
+      signature_align: item.signature_align || 'left',
+      signature_scale: item.signature_scale || 100,
+      signature_top_spacing: item.signature_top_spacing ?? 0,
       ba_number: formatBaNumber({
         subjectCode: item.subject_code,
         externalPartyCode: item.external_party_code,
@@ -1216,6 +1236,7 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
     subjectName: string;
     externalPartyName: string;
     signers: BeritaAcaraSigner[];
+    isRevision?: boolean;
   }): Promise<number> => {
     const pendingRegistered = (params.signers || []).filter(
       (s) => s.user_email && !s.signed_at
@@ -1242,12 +1263,20 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
         {
           recipient: recipientName,
           recipient_email: signer.user_email,
-          title: `Permintaan Tanda Tangan BA ${params.baNumber}`,
-          message: `Anda terdaftar sebagai penandatangan (${
-            signer.role_label || 'Mengetahui'
-          }) pada BA ${params.baNumber} (${params.subjectName} - ${
-            params.externalPartyName
-          }). Klik untuk menandatangani.`,
+          title: params.isRevision
+            ? `Tanda Tangan Ulang BA ${params.baNumber}`
+            : `Permintaan Tanda Tangan BA ${params.baNumber}`,
+          message: params.isRevision
+            ? `BA ${params.baNumber} (${params.subjectName} - ${
+                params.externalPartyName
+              }) telah diperbarui oleh pembuat sehingga tanda tangan Anda (${
+                signer.role_label || 'Mengetahui'
+              }) di-reset. Silakan tinjau & tandatangani kembali.`
+            : `Anda terdaftar sebagai penandatangan (${
+                signer.role_label || 'Mengetahui'
+              }) pada BA ${params.baNumber} (${params.subjectName} - ${
+                params.externalPartyName
+              }). Klik untuk menandatangani.`,
           type: 'Berita Acara',
           ba_id: params.baId,
           ba_number: params.baNumber,
@@ -1309,8 +1338,14 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
           s.user_email && s.user_email.trim().toLowerCase() === normalizedMyEmail;
         const matchesTarget = targetSignerId ? s.id === targetSignerId : isMyEmail && !s.signed_at;
         if (!isMyEmail || !matchesTarget) return s;
+        const {
+          signature_scale: _sc,
+          signature_offset_x: _ox,
+          signature_offset_y: _oy,
+          ...rest
+        } = s;
         return {
-          ...s,
+          ...rest,
           signature_image: signatureDataUrl,
           signed_at: nowIso,
           signed_at_display: formattedTimestamp,
@@ -1422,30 +1457,96 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
     setSignConfirmModal({ signerId });
   };
 
-  const handleSaveBa = async (targetStatus: 'DRAFT' | 'FINAL') => {
+  const validateDraftForSave = (): string | null => {
     if (!draft.process_name.trim()) {
       toast.error('Proses yang dijalankan wajib diisi.');
-      return;
+      return null;
     }
     if (!draft.subject_name.trim() || !draft.subject_code.trim()) {
       toast.error('Subjek proses dan singkatan subjek wajib diisi.');
-      return;
+      return null;
     }
     if (!draft.external_party_type.trim() || !draft.external_party_name.trim() || !draft.external_party_code.trim()) {
       toast.error('Pihak eksternal, nama pihak eksternal, dan singkatannya wajib diisi.');
-      return;
+      return null;
     }
 
     const uid = auth.currentUser?.uid || currentUserUid;
     if (!uid) {
       toast.error('Sesi pengguna tidak ditemukan. Silakan login ulang.');
-      return;
+      return null;
     }
 
     if (draft.id && draft.authorId !== uid) {
       toast.error('Hanya pembuat Berita Acara yang dapat mengedit dokumen ini.');
+      return null;
+    }
+
+    return uid;
+  };
+
+  const getSignedSignersOnExistingBa = (): BeritaAcaraSigner[] => {
+    if (!draft.id) return [];
+    const liveDoc = baList.find((b) => b.id === draft.id);
+    const signedMap = new Map<string, BeritaAcaraSigner>();
+    for (const s of liveDoc?.signers || []) {
+      if (s.signed_at || s.is_certified) {
+        signedMap.set(s.id, s);
+      }
+    }
+    for (const s of draft.signers || []) {
+      if (s.signed_at || s.is_certified) {
+        signedMap.set(s.id, s);
+      }
+    }
+    return Array.from(signedMap.values());
+  };
+
+  const resetSignersDigitalSignatures = (signers: BeritaAcaraSigner[]): BeritaAcaraSigner[] =>
+    signers.map((s) => {
+      const wasDigitallySigned = Boolean(s.signed_at || s.is_certified);
+      const isRegistered = Boolean(s.user_email);
+      if (!wasDigitallySigned && !(isRegistered && s.signature_image)) {
+        return s;
+      }
+      const {
+        signature_image: _si,
+        signed_at: _sa,
+        signed_at_display: _sad,
+        signed_by_uid: _sbu,
+        signed_by_email: _sbe,
+        signature_scale: _sc,
+        signature_offset_x: _ox,
+        signature_offset_y: _oy,
+        ...rest
+      } = s;
+      return {
+        ...rest,
+        is_certified: false,
+      };
+    });
+
+  const handleRequestSaveBa = (targetStatus: 'DRAFT' | 'FINAL') => {
+    if (!validateDraftForSave()) return;
+
+    const signedSigners = getSignedSignersOnExistingBa();
+    if (draft.id && (targetStatus === 'FINAL' || signedSigners.length > 0)) {
+      setSaveConfirmModal({
+        targetStatus,
+        signedSigners,
+      });
       return;
     }
+
+    void executeSaveBa(targetStatus, false);
+  };
+
+  const executeSaveBa = async (
+    targetStatus: 'DRAFT' | 'FINAL',
+    resetExistingSignatures: boolean
+  ) => {
+    const uid = validateDraftForSave();
+    if (!uid) return;
 
     setIsSaving(true);
     try {
@@ -1495,6 +1596,11 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
 
       const periodLabel = getPeriodLabel(draft.period_month, draft.period_year);
 
+      const preparedSigners =
+        draft.id && resetExistingSignatures
+          ? resetSignersDigitalSignatures(draft.signers)
+          : draft.signers;
+
       // Guard approximate payload size (< 900KB for Firestore safety) & strip any undefined fields
       const approxPayload = stripUndefinedDeep({
         ba_number: finalBaNumber,
@@ -1516,7 +1622,11 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
         closing_text: (draft.closing_text || '').trim().slice(0, 1000),
         sirclo_parties: draft.sirclo_parties.slice(0, 20),
         external_parties: draft.external_parties.slice(0, 20),
-        signers: draft.signers.slice(0, 30),
+        signers: preparedSigners.slice(0, 30),
+        signature_columns: draft.signature_columns || 3,
+        signature_align: draft.signature_align || 'left',
+        signature_scale: draft.signature_scale || 100,
+        signature_top_spacing: draft.signature_top_spacing ?? 0,
         summary_mode: draft.summary_mode,
         summary_tables: draft.summary_tables.slice(0, 20),
         summary_images: draft.summary_images.slice(0, 10),
@@ -1553,7 +1663,9 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
           await addDoc(collection(db, 'activity_log'), {
             task_id: draft.id,
             user: currentUserName,
-            action: 'Updated Berita Acara',
+            action: resetExistingSignatures
+              ? 'Updated Berita Acara (Reset TTD)'
+              : 'Updated Berita Acara',
             details: `${finalBaNumber} (${targetStatus})`,
             created_at: serverTimestamp(),
           });
@@ -1575,19 +1687,34 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
               subjectName: approxPayload.subject_name,
               externalPartyName: approxPayload.external_party_name,
               signers: approxPayload.signers,
+              isRevision: resetExistingSignatures,
             });
           } catch (notifErr) {
             console.warn('Signer notification dispatch failed:', notifErr);
           }
         }
 
-        toast.success(
-          targetStatus === 'FINAL'
-            ? notifiedCount > 0
-              ? `Berita Acara ${finalBaNumber} disimpan & notifikasi TTD dikirim ke ${notifiedCount} user.`
-              : `Berita Acara ${finalBaNumber} berhasil disimpan.`
-            : 'Draft Berita Acara diperbarui.'
-        );
+        if (targetStatus === 'FINAL') {
+          if (resetExistingSignatures) {
+            toast.success(
+              notifiedCount > 0
+                ? `BA ${finalBaNumber} diperbarui, tanda tangan di-reset & notifikasi TTD ulang dikirim ke ${notifiedCount} user.`
+                : `Berita Acara ${finalBaNumber} diperbarui & tanda tangan di-reset.`
+            );
+          } else {
+            toast.success(
+              notifiedCount > 0
+                ? `Berita Acara ${finalBaNumber} disimpan & notifikasi TTD dikirim ke ${notifiedCount} user.`
+                : `Berita Acara ${finalBaNumber} berhasil disimpan.`
+            );
+          }
+        } else {
+          toast.success(
+            resetExistingSignatures
+              ? 'Draft Berita Acara diperbarui & tanda tangan sebelumnya telah di-reset.'
+              : 'Draft Berita Acara diperbarui.'
+          );
+        }
       } else {
         const newDocRef = doc(collection(db, 'berita_acara'));
         try {
@@ -1689,9 +1816,18 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
     }
   };
 
-  // ==================== RENDER LIST MODE ====================
-  if (mode === 'list') {
-    return (
+  const estimatedFullNumber = formatBaNumber({
+    subjectCode: draft.subject_code,
+    externalPartyCode: draft.external_party_code,
+    month: draft.period_month,
+    year: draft.period_year,
+    sequenceNumber: draft.sequence_number > 0 ? draft.sequence_number : estimatedNextSeq,
+    isDraft: false,
+  });
+
+  return (
+    <>
+      {mode === 'list' ? (
       <div className="flex-1 flex flex-col min-h-0 bg-[var(--bg-body)] overflow-hidden">
         {/* Hidden print container when user prints directly from history table */}
         {printingFromList && (
@@ -2520,20 +2656,7 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
           </div>
         )}
       </div>
-    );
-  }
-
-  // ==================== RENDER EDITOR MODE ====================
-  const estimatedFullNumber = formatBaNumber({
-    subjectCode: draft.subject_code,
-    externalPartyCode: draft.external_party_code,
-    month: draft.period_month,
-    year: draft.period_year,
-    sequenceNumber: draft.sequence_number > 0 ? draft.sequence_number : estimatedNextSeq,
-    isDraft: false,
-  });
-
-  return (
+      ) : (
     <div className="flex-1 flex flex-col min-h-0 bg-[var(--bg-body)] overflow-hidden ba-print-container">
       {/* Editor Top Action Bar */}
       <div className="no-print bg-[var(--bg-surface)] border-b border-[var(--border-color)] px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 shrink-0">
@@ -2626,7 +2749,7 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
           )}
           {isDraftCreator && (
             <button
-              onClick={() => handleSaveBa('DRAFT')}
+              onClick={() => handleRequestSaveBa('DRAFT')}
               disabled={isSaving}
               className="btn-secondary text-xs md:text-sm py-1.5 px-3 inline-flex items-center gap-1.5"
             >
@@ -2658,7 +2781,7 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
           </button>
           {isDraftCreator && (
             <button
-              onClick={() => handleSaveBa('FINAL')}
+              onClick={() => handleRequestSaveBa('FINAL')}
               disabled={isSaving}
               className="btn-primary text-xs md:text-sm py-1.5 px-3.5 inline-flex items-center gap-1.5"
             >
@@ -3246,6 +3369,132 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
               </span>
             </div>
 
+            {/* Global Signature Layout & Size Controls */}
+            <div className="border border-[var(--border-color)] rounded-md p-3 bg-[var(--bg-body)] space-y-2.5">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-semibold text-[var(--text-primary)]">
+                  Pengaturan Ukuran & Letak Tanda Tangan
+                </span>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setDraft((prev) => ({
+                      ...prev,
+                      signature_columns: 3,
+                      signature_align: 'left',
+                      signature_scale: 100,
+                      signature_top_spacing: 0,
+                    }))
+                  }
+                  className="text-[11px] text-[var(--accent-color)] hover:underline"
+                >
+                  Reset Default
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                <div>
+                  <label className="block text-[11px] text-[var(--text-muted)] mb-1">
+                    Kolom per Baris
+                  </label>
+                  <div className="grid grid-cols-4 gap-1">
+                    {([1, 2, 3, 4] as const).map((colCount) => (
+                      <button
+                        key={colCount}
+                        type="button"
+                        onClick={() =>
+                          setDraft((prev) => ({ ...prev, signature_columns: colCount }))
+                        }
+                        className={`py-1 rounded text-xs font-semibold border transition-colors ${
+                          (draft.signature_columns || 3) === colCount
+                            ? 'bg-[var(--accent-color)] text-white border-[var(--accent-color)]'
+                            : 'bg-[var(--bg-surface)] text-[var(--text-secondary)] border-[var(--border-color)] hover:bg-[var(--bg-secondary)]'
+                        }`}
+                      >
+                        {colCount} Kol
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] text-[var(--text-muted)] mb-1">
+                    Perataan Posisi Baris
+                  </label>
+                  <div className="grid grid-cols-3 gap-1">
+                    {(
+                      [
+                        { value: 'left', label: 'Kiri' },
+                        { value: 'center', label: 'Tengah' },
+                        { value: 'right', label: 'Kanan' },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        onClick={() =>
+                          setDraft((prev) => ({ ...prev, signature_align: opt.value }))
+                        }
+                        className={`py-1 rounded text-xs font-semibold border transition-colors ${
+                          (draft.signature_align || 'left') === opt.value
+                            ? 'bg-[var(--accent-color)] text-white border-[var(--accent-color)]'
+                            : 'bg-[var(--bg-surface)] text-[var(--text-secondary)] border-[var(--border-color)] hover:bg-[var(--bg-secondary)]'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div>
+                  <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)] mb-1">
+                    <span>Ukuran Gambar TTD</span>
+                    <span className="font-mono font-semibold text-[var(--text-primary)] tabular-nums">
+                      {draft.signature_scale || 100}%
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={60}
+                    max={180}
+                    step={5}
+                    value={draft.signature_scale || 100}
+                    onChange={(e) =>
+                      setDraft((prev) => ({
+                        ...prev,
+                        signature_scale: Number(e.target.value),
+                      }))
+                    }
+                    className="w-full accent-[var(--accent-color)] cursor-pointer"
+                  />
+                </div>
+
+                <div>
+                  <div className="flex items-center justify-between text-[11px] text-[var(--text-muted)] mb-1">
+                    <span>Jarak Atas Blok TTD</span>
+                    <span className="font-mono font-semibold text-[var(--text-primary)] tabular-nums">
+                      {draft.signature_top_spacing ?? 0} px
+                    </span>
+                  </div>
+                  <input
+                    type="range"
+                    min={0}
+                    max={40}
+                    step={2}
+                    value={draft.signature_top_spacing ?? 0}
+                    onChange={(e) =>
+                      setDraft((prev) => ({
+                        ...prev,
+                        signature_top_spacing: Number(e.target.value),
+                      }))
+                    }
+                    className="w-full accent-[var(--accent-color)] cursor-pointer"
+                  />
+                </div>
+              </div>
+            </div>
+
             <div className="space-y-3">
               {draft.signers.map((signer, index) => {
                 const isRegisteredSigner = Boolean(signer.user_email);
@@ -3566,6 +3815,119 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
                         </>
                       )}
                     </div>
+
+                    {/* Per-signer Signature Size & Position Fine-tuning */}
+                    {signer.signature_image && (
+                      <div className="pt-2 border-t border-[var(--border-color)]/60 space-y-1.5">
+                        <div className="flex items-center justify-between">
+                          <span className="text-[11px] font-medium text-[var(--text-muted)]">
+                            Sesuaikan Ukuran & Letak TTD Ini
+                          </span>
+                          {(signer.signature_scale !== undefined ||
+                            (signer.signature_offset_x || 0) !== 0 ||
+                            (signer.signature_offset_y || 0) !== 0) && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setDraft((prev) => ({
+                                  ...prev,
+                                  signers: prev.signers.map((s) => {
+                                    if (s.id !== signer.id) return s;
+                                    const {
+                                      signature_scale: _sc,
+                                      signature_offset_x: _ox,
+                                      signature_offset_y: _oy,
+                                      ...rest
+                                    } = s;
+                                    return rest;
+                                  }),
+                                }))
+                              }
+                              className="text-[10.5px] text-[var(--accent-color)] hover:underline"
+                            >
+                              Reset TTD Ini
+                            </button>
+                          )}
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                          <div>
+                            <div className="flex items-center justify-between text-[10.5px] text-[var(--text-muted)]">
+                              <span>Ukuran</span>
+                              <span className="font-mono tabular-nums text-[var(--text-primary)]">
+                                {signer.signature_scale ?? (draft.signature_scale || 100)}%
+                              </span>
+                            </div>
+                            <input
+                              type="range"
+                              min={60}
+                              max={180}
+                              step={5}
+                              value={signer.signature_scale ?? (draft.signature_scale || 100)}
+                              onChange={(e) => {
+                                const val = Number(e.target.value);
+                                setDraft((prev) => ({
+                                  ...prev,
+                                  signers: prev.signers.map((s) =>
+                                    s.id === signer.id ? { ...s, signature_scale: val } : s
+                                  ),
+                                }));
+                              }}
+                              className="w-full accent-[var(--accent-color)] cursor-pointer"
+                            />
+                          </div>
+                          <div>
+                            <div className="flex items-center justify-between text-[10.5px] text-[var(--text-muted)]">
+                              <span>Geser Kiri/Kanan</span>
+                              <span className="font-mono tabular-nums text-[var(--text-primary)]">
+                                {signer.signature_offset_x || 0}px
+                              </span>
+                            </div>
+                            <input
+                              type="range"
+                              min={-30}
+                              max={30}
+                              step={2}
+                              value={signer.signature_offset_x || 0}
+                              onChange={(e) => {
+                                const val = Number(e.target.value);
+                                setDraft((prev) => ({
+                                  ...prev,
+                                  signers: prev.signers.map((s) =>
+                                    s.id === signer.id ? { ...s, signature_offset_x: val } : s
+                                  ),
+                                }));
+                              }}
+                              className="w-full accent-[var(--accent-color)] cursor-pointer"
+                            />
+                          </div>
+                          <div>
+                            <div className="flex items-center justify-between text-[10.5px] text-[var(--text-muted)]">
+                              <span>Geser Naik/Turun</span>
+                              <span className="font-mono tabular-nums text-[var(--text-primary)]">
+                                {signer.signature_offset_y || 0}px
+                              </span>
+                            </div>
+                            <input
+                              type="range"
+                              min={-20}
+                              max={20}
+                              step={2}
+                              value={signer.signature_offset_y || 0}
+                              onChange={(e) => {
+                                const val = Number(e.target.value);
+                                setDraft((prev) => ({
+                                  ...prev,
+                                  signers: prev.signers.map((s) =>
+                                    s.id === signer.id ? { ...s, signature_offset_y: val } : s
+                                  ),
+                                }));
+                              }}
+                              className="w-full accent-[var(--accent-color)] cursor-pointer"
+                            />
+                          </div>
+                        </div>
+                      </div>
+                    )}
                   </div>
                 );
               })}
@@ -4007,11 +4369,13 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
                   </span>
                 </span>
               </div>
-              <img
-                src={myDigitalSignature}
-                alt="Tanda Tangan Saya"
-                className="max-h-14 max-w-[160px] object-contain my-1"
-              />
+              <div className="w-[140px] h-[42px] flex items-center justify-center my-1 overflow-hidden">
+                <img
+                  src={myDigitalSignature}
+                  alt="Tanda Tangan Saya"
+                  className="max-h-[42px] max-w-[140px] object-contain"
+                />
+              </div>
               <p className="text-[8px] text-gray-500">
                 Signed: {formatCertifiedTimestamp(new Date())}
               </p>
@@ -4063,7 +4427,124 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
         </div>
       )}
 
-      {/* Modal Kelola / Buat Tanda Tangan Digital */}
+      {/* Konfirmasi Simpan Perubahan BA & Reset Tanda Tangan */}
+      {saveConfirmModal && (
+        <div className="no-print fixed inset-0 z-[215] flex items-center justify-center bg-black/55 p-4">
+          <div className="bg-[var(--bg-surface)] border border-[var(--border-color)] rounded-xl max-w-md w-full p-5 shadow-2xl space-y-4">
+            <div className="flex items-center justify-between border-b border-[var(--border-color)] pb-2.5">
+              <div className="flex items-center gap-2">
+                {saveConfirmModal.signedSigners.length > 0 ? (
+                  <AlertTriangle className="w-5 h-5 text-amber-500 shrink-0" />
+                ) : (
+                  <FileText className="w-5 h-5 text-[var(--accent-color)] shrink-0" />
+                )}
+                <h3 className="text-base font-bold text-[var(--text-primary)]">
+                  {saveConfirmModal.signedSigners.length > 0
+                    ? 'Konfirmasi Simpan & Reset Tanda Tangan'
+                    : draft.sequence_number > 0
+                    ? 'Konfirmasi Simpan Perubahan'
+                    : 'Konfirmasi Terbitkan Berita Acara'}
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSaveConfirmModal(null)}
+                disabled={isSaving}
+                className="p-1 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="text-xs text-[var(--text-secondary)] space-y-1">
+              <p>
+                Nomor BA:{' '}
+                <strong className="font-mono text-[var(--text-primary)]">
+                  {draft.sequence_number > 0 ? draft.ba_number : estimatedFullNumber}
+                </strong>
+              </p>
+              <p>
+                Subjek: <strong className="text-[var(--text-primary)]">{draft.subject_name}</strong> —{' '}
+                {draft.external_party_name}
+              </p>
+            </div>
+
+            {saveConfirmModal.signedSigners.length > 0 ? (
+              <div className="rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 space-y-2 text-xs">
+                <p className="font-semibold text-amber-700 dark:text-amber-300">
+                  Dokumen ini sudah ditandatangani secara digital oleh:
+                </p>
+                <ul className="space-y-1 pl-4 list-disc text-[var(--text-primary)]">
+                  {saveConfirmModal.signedSigners.map((s) => (
+                    <li key={s.id}>
+                      <strong>{s.name || s.user_name}</strong>
+                      {s.role_label ? ` (${s.role_label})` : ''}
+                    </li>
+                  ))}
+                </ul>
+                <p className="text-[var(--text-secondary)] leading-relaxed pt-1">
+                  Menyimpan perubahan akan <strong>me-reset seluruh tanda tangan</strong> yang sudah
+                  ada
+                  {saveConfirmModal.targetStatus === 'FINAL'
+                    ? ' dan mengirimkan kembali notifikasi permintaan tanda tangan kepada seluruh penandatangan terdaftar.'
+                    : ' pada draft ini.'}
+                </p>
+              </div>
+            ) : (
+              <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
+                {draft.sequence_number > 0
+                  ? 'Apakah Anda yakin ingin menyimpan perubahan pada Berita Acara ini?'
+                  : 'Apakah Anda yakin ingin menyimpan dan menerbitkan Berita Acara ini?'}
+                {saveConfirmModal.targetStatus === 'FINAL' &&
+                draft.signers.some((s) => Boolean(s.user_email))
+                  ? ' Notifikasi permintaan tanda tangan akan dikirim ke penandatangan terdaftar yang belum menandatangani.'
+                  : ''}
+              </p>
+            )}
+
+            <div className="flex justify-end gap-2 pt-2 border-t border-[var(--border-color)]">
+              <button
+                type="button"
+                onClick={() => setSaveConfirmModal(null)}
+                disabled={isSaving}
+                className="btn-secondary text-xs py-1.5 px-3"
+              >
+                Batal
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  const { targetStatus, signedSigners } = saveConfirmModal;
+                  setSaveConfirmModal(null);
+                  await executeSaveBa(targetStatus, signedSigners.length > 0);
+                }}
+                disabled={isSaving}
+                className={`${
+                  saveConfirmModal.signedSigners.length > 0
+                    ? 'bg-amber-600 hover:bg-amber-700 text-white rounded font-medium'
+                    : 'btn-primary'
+                } text-xs py-1.5 px-4 inline-flex items-center gap-1.5 transition-colors`}
+              >
+                {isSaving ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : saveConfirmModal.signedSigners.length > 0 ? (
+                  <AlertTriangle className="w-3.5 h-3.5" />
+                ) : (
+                  <Save className="w-3.5 h-3.5" />
+                )}
+                {saveConfirmModal.signedSigners.length > 0
+                  ? 'Ya, Simpan & Reset TTD'
+                  : 'Ya, Simpan Perubahan'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+    </div>
+      )}
+
+      {/* Modal Kelola / Buat Tanda Tangan Digital (tersedia di List & Detail BA) */}
       <DigitalSignatureModal
         isOpen={isSignatureModalOpen}
         onClose={() => {
@@ -4085,7 +4566,7 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
           pendingSignSetupTarget ? 'Simpan & Tanda Tangani BA' : 'Simpan Tanda Tangan'
         }
       />
-    </div>
+    </>
   );
 });
 

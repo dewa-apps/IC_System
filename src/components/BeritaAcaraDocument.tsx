@@ -304,97 +304,208 @@ export default function BeritaAcaraDocument({
           </p>
 
           {/* Location & Date */}
-          <p className="text-[11px] mb-2 ba-avoid-break">
+          <p
+            className="text-[11px] mb-2 ba-avoid-break"
+            style={{
+              marginTop: `${Math.min(40, Math.max(0, Number(data.signature_top_spacing) || 0))}px`,
+            }}
+          >
             {data.location || 'Tangerang'}, {formatIndonesianDate(data.ba_date)}
           </p>
 
-          {/* Dynamic Signers Grid (3 Columns per row matching PDF) */}
+          {/* Dynamic Signers Grid (Configurable columns, alignment, size & offset) */}
           <div className="ba-avoid-break mt-1">
             {data.signers && data.signers.length > 0 ? (
-              <div className="grid grid-cols-3 gap-x-6 gap-y-7 text-center text-[11px]">
-                {data.signers.map((signer) => (
-                  <div key={signer.id} className="flex flex-col items-center">
-                    <p className="text-gray-900 mb-1">{signer.role_label || 'Mengetahui,'}</p>
-                    {signer.is_certified && signer.signature_image ? (
-                      <div className="w-full max-w-[205px] flex flex-col items-center my-0.5">
-                        <div className="w-full flex items-center justify-between gap-2 px-1 mb-0.5">
-                          <span className="inline-flex items-center gap-1">
-                            <svg
-                              width="11"
-                              height="11"
-                              viewBox="0 0 24 24"
-                              fill="none"
-                              aria-hidden="true"
-                            >
-                              <path
-                                d="M12 2L4 5.5V11.5C4 16.8 7.4 21.6 12 23C16.6 21.6 20 16.8 20 11.5V5.5L12 2Z"
-                                fill="#10B981"
-                              />
-                              <path
-                                d="M8.8 12.2L11 14.4L15.4 9.7"
-                                stroke="#FFFFFF"
-                                strokeWidth="2.3"
-                                strokeLinecap="round"
-                                strokeLinejoin="round"
-                              />
-                            </svg>
-                            <span className="text-[8.5px] font-extrabold tracking-tight text-[#0F172A]">
-                              ICSystem
-                            </span>
-                          </span>
-                          <span className="inline-flex items-center gap-1">
-                            <svg
-                              width="10"
-                              height="10"
-                              viewBox="0 0 24 24"
-                              fill="none"
-                              aria-hidden="true"
-                            >
-                              <circle cx="12" cy="12" r="10" fill="#0F172A" />
-                              <path
-                                d="M8.5 12.3L10.8 14.6L15.6 9.6"
-                                stroke="#FFFFFF"
-                                strokeWidth="2.3"
-                                strokeLinecap="round"
-                                strokeLinejoin="round"
-                              />
-                            </svg>
-                            <span className="text-[8px] font-bold tracking-wider text-[#0F172A]">
-                              CERTIFIED
-                            </span>
-                          </span>
+              (() => {
+                const cols = Math.min(4, Math.max(1, Number(data.signature_columns) || 3));
+                const gapPx = cols >= 4 ? 16 : 24;
+                const align = data.signature_align || 'left';
+                const justifyClass =
+                  align === 'center'
+                    ? 'justify-center'
+                    : align === 'right'
+                    ? 'justify-end'
+                    : 'justify-start';
+                const globalScale = Math.min(
+                  180,
+                  Math.max(60, Number(data.signature_scale) || 100)
+                );
+
+                const rows: typeof data.signers[] = [];
+                for (let i = 0; i < data.signers.length; i += cols) {
+                  rows.push(data.signers.slice(i, i + cols));
+                }
+
+                return (
+                  <div className="space-y-7 text-center text-[11px]">
+                    {rows.map((rowSigners, rIdx) => {
+                      const rowHasCertified = rowSigners.some(
+                        (s) => Boolean(s.is_certified && s.signature_image)
+                      );
+                      const rowMaxScaleFactor = rowSigners.reduce((maxF, s) => {
+                        const pct = Math.min(
+                          180,
+                          Math.max(60, Number(s.signature_scale) || globalScale)
+                        );
+                        return Math.max(maxF, pct / 100);
+                      }, 1);
+                      const rowImgAreaH = rowHasCertified
+                        ? Math.max(44, Math.round(44 * rowMaxScaleFactor))
+                        : Math.max(62, Math.round(62 * rowMaxScaleFactor));
+                      const rowMiddleH = rowHasCertified ? rowImgAreaH + 34 : rowImgAreaH;
+
+                      return (
+                        <div
+                          key={rIdx}
+                          className={`flex items-start ${justifyClass}`}
+                          style={{ columnGap: `${gapPx}px` }}
+                        >
+                          {rowSigners.map((signer) => {
+                            const scalePct = Math.min(
+                              180,
+                              Math.max(60, Number(signer.signature_scale) || globalScale)
+                            );
+                            const sFactor = scalePct / 100;
+                            const offsetX = Math.min(
+                              30,
+                              Math.max(-30, Number(signer.signature_offset_x) || 0)
+                            );
+                            const offsetY = Math.min(
+                              20,
+                              Math.max(-20, Number(signer.signature_offset_y) || 0)
+                            );
+
+                            const certImgMaxH = Math.round(42 * sFactor);
+                            const manualImgMaxH = Math.round(58 * sFactor);
+                            const imgMaxW = Math.round(140 * sFactor);
+
+                            return (
+                              <div
+                                key={signer.id}
+                                className="flex flex-col items-center shrink-0"
+                                style={{
+                                  width: `calc((100% - ${(cols - 1) * gapPx}px) / ${cols})`,
+                                }}
+                              >
+                                <p className="text-gray-900 mb-1">
+                                  {signer.role_label || 'Mengetahui,'}
+                                </p>
+                                <div
+                                  className="w-full flex flex-col items-center justify-center my-0.5"
+                                  style={{ height: `${rowMiddleH}px` }}
+                                >
+                                  {signer.is_certified && signer.signature_image ? (
+                                    <div className="w-full max-w-[205px] flex flex-col items-center">
+                                      <div className="w-full flex items-center justify-between gap-2 px-1 mb-0.5">
+                                        <span className="inline-flex items-center gap-1">
+                                          <svg
+                                            width="11"
+                                            height="11"
+                                            viewBox="0 0 24 24"
+                                            fill="none"
+                                            aria-hidden="true"
+                                          >
+                                            <path
+                                              d="M12 2L4 5.5V11.5C4 16.8 7.4 21.6 12 23C16.6 21.6 20 16.8 20 11.5V5.5L12 2Z"
+                                              fill="#10B981"
+                                            />
+                                            <path
+                                              d="M8.8 12.2L11 14.4L15.4 9.7"
+                                              stroke="#FFFFFF"
+                                              strokeWidth="2.3"
+                                              strokeLinecap="round"
+                                              strokeLinejoin="round"
+                                            />
+                                          </svg>
+                                          <span className="text-[8.5px] font-extrabold tracking-tight text-[#0F172A]">
+                                            ICSystem
+                                          </span>
+                                        </span>
+                                        <span className="inline-flex items-center gap-1">
+                                          <svg
+                                            width="10"
+                                            height="10"
+                                            viewBox="0 0 24 24"
+                                            fill="none"
+                                            aria-hidden="true"
+                                          >
+                                            <circle cx="12" cy="12" r="10" fill="#0F172A" />
+                                            <path
+                                              d="M8.5 12.3L10.8 14.6L15.6 9.6"
+                                              stroke="#FFFFFF"
+                                              strokeWidth="2.3"
+                                              strokeLinecap="round"
+                                              strokeLinejoin="round"
+                                            />
+                                          </svg>
+                                          <span className="text-[8px] font-bold tracking-wider text-[#0F172A]">
+                                            CERTIFIED
+                                          </span>
+                                        </span>
+                                      </div>
+                                      <div
+                                        className="w-full flex items-center justify-center overflow-visible"
+                                        style={{ height: `${rowImgAreaH}px` }}
+                                      >
+                                        <img
+                                          src={signer.signature_image}
+                                          alt={`Tanda tangan ${signer.name}`}
+                                          className="object-contain"
+                                          style={{
+                                            maxHeight: `${certImgMaxH}px`,
+                                            maxWidth: `min(100%, ${imgMaxW}px)`,
+                                            transform:
+                                              offsetX !== 0 || offsetY !== 0
+                                                ? `translate(${offsetX}px, ${offsetY}px)`
+                                                : undefined,
+                                          }}
+                                        />
+                                      </div>
+                                      <p className="text-[7.5px] text-gray-500 leading-tight whitespace-nowrap mt-0.5">
+                                        Signed: {signer.signed_at_display || '-'}
+                                      </p>
+                                    </div>
+                                  ) : (
+                                    <div
+                                      className="w-full flex items-center justify-center overflow-visible"
+                                      style={{ height: `${rowMiddleH}px` }}
+                                    >
+                                      {signer.signature_image ? (
+                                        <img
+                                          src={signer.signature_image}
+                                          alt={`Tanda tangan ${signer.name}`}
+                                          className="object-contain"
+                                          style={{
+                                            maxHeight: `${manualImgMaxH}px`,
+                                            maxWidth: `min(100%, ${imgMaxW}px)`,
+                                            transform:
+                                              offsetX !== 0 || offsetY !== 0
+                                                ? `translate(${offsetX}px, ${offsetY}px)`
+                                                : undefined,
+                                          }}
+                                        />
+                                      ) : null}
+                                    </div>
+                                  )}
+                                </div>
+                                <p className="underline text-gray-900 font-medium leading-tight">
+                                  {signer.name || '................................'}
+                                </p>
+                                <p className="text-[10.5px] text-gray-800 leading-tight mt-0.5">
+                                  {signer.title ||
+                                    (signer.party_side === 'EXTERNAL'
+                                      ? data.external_party_name
+                                      : '')}
+                                </p>
+                              </div>
+                            );
+                          })}
                         </div>
-                        <div className="h-[44px] w-full flex items-center justify-center">
-                          <img
-                            src={signer.signature_image}
-                            alt={`Tanda tangan ${signer.name}`}
-                            className="max-h-[42px] max-w-[140px] object-contain"
-                          />
-                        </div>
-                        <p className="text-[7.5px] text-gray-500 leading-tight mb-1 whitespace-nowrap">
-                          Signed: {signer.signed_at_display || '-'}
-                        </p>
-                      </div>
-                    ) : (
-                      <div className="h-[62px] w-full flex items-center justify-center my-0.5">
-                        {signer.signature_image ? (
-                          <img
-                            src={signer.signature_image}
-                            alt={`Tanda tangan ${signer.name}`}
-                            className="max-h-[58px] max-w-[140px] object-contain"
-                          />
-                        ) : null}
-                      </div>
-                    )}
-                    <p className="underline text-gray-900 font-medium leading-tight">
-                      {signer.name || '................................'}
-                    </p>
-                    <p className="text-[10.5px] text-gray-800 leading-tight mt-0.5">
-                      {signer.title || (signer.party_side === 'EXTERNAL' ? data.external_party_name : '')}
-                    </p>
+                      );
+                    })}
                   </div>
-                ))}
-              </div>
+                );
+              })()
             ) : (
               <p className="text-gray-400 italic text-[10px] no-print">
                 Tambahkan penandatangan PIC SIRCLO dan Pihak Eksternal pada panel kiri.
@@ -410,6 +521,11 @@ export default function BeritaAcaraDocument({
           <span>Halaman 2 — Lampiran (Halaman Terpisah)</span>
         </div>
         <div className="ba-a4-sheet bg-white text-gray-900 w-[794px] max-w-full mx-auto px-12 py-10 shadow-sm border border-gray-200 min-h-[1080px] print:min-h-0">
+          {/* SIRCLO Logo */}
+          <div className="mb-5">
+            <SircloDocumentLogo />
+          </div>
+
           <h2 className="text-[12px] font-bold text-gray-900 mb-3">Lampiran :</h2>
 
           {!hasAttachmentContent && (

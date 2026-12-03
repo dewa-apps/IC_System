@@ -106,6 +106,43 @@ function trimCanvasToPng(sourceCanvas: HTMLCanvasElement): string | null {
   return outCanvas.toDataURL('image/png');
 }
 
+async function renderAdjustedSignatureToPng(
+  rawDataUrl: string,
+  scalePct: number,
+  offsetX: number,
+  offsetY: number
+): Promise<string> {
+  if (scalePct === 100 && offsetX === 0 && offsetY === 0) {
+    return rawDataUrl;
+  }
+
+  const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+    const image = new Image();
+    image.onload = () => resolve(image);
+    image.onerror = () => reject(new Error('Gagal memproses posisi gambar tanda tangan.'));
+    image.src = rawDataUrl;
+  });
+
+  // 3x resolution of the 140x42 preview stamp box
+  const frameW = 420;
+  const frameH = 126;
+  const outCanvas = document.createElement('canvas');
+  outCanvas.width = frameW;
+  outCanvas.height = frameH;
+  const ctx = outCanvas.getContext('2d');
+  if (!ctx) return rawDataUrl;
+
+  const fitScale = Math.min(frameW / Math.max(1, img.width), frameH / Math.max(1, img.height));
+  const factor = Math.min(1.6, Math.max(0.5, scalePct / 100));
+  const drawW = img.width * fitScale * factor;
+  const drawH = img.height * fitScale * factor;
+  const drawX = (frameW - drawW) / 2 + offsetX * 3;
+  const drawY = (frameH - drawH) / 2 + offsetY * 3;
+
+  ctx.drawImage(img, drawX, drawY, drawW, drawH);
+  return outCanvas.toDataURL('image/png');
+}
+
 export default function DigitalSignatureModal({
   isOpen,
   onClose,
@@ -120,8 +157,12 @@ export default function DigitalSignatureModal({
   const [tab, setTab] = useState<'draw' | 'upload'>('draw');
   const [penColor, setPenColor] = useState<'#0F172A' | '#1E3A8A'>('#0F172A');
   const [hasDrawn, setHasDrawn] = useState(false);
+  const [drawnPreview, setDrawnPreview] = useState<string | null>(null);
   const [uploadedPreview, setUploadedPreview] = useState<string | null>(currentSignature);
   const [removeWhiteBg, setRemoveWhiteBg] = useState(true);
+  const [sigScale, setSigScale] = useState(100);
+  const [sigOffsetX, setSigOffsetX] = useState(0);
+  const [sigOffsetY, setSigOffsetY] = useState(0);
   const [isSaving, setIsSaving] = useState(false);
   const [isDeleting, setIsDeleting] = useState(false);
 
@@ -134,6 +175,10 @@ export default function DigitalSignatureModal({
     if (!isOpen) return;
     setUploadedPreview(currentSignature);
     setHasDrawn(false);
+    setDrawnPreview(null);
+    setSigScale(100);
+    setSigOffsetX(0);
+    setSigOffsetY(0);
     setTab('draw');
   }, [isOpen, currentSignature]);
 
@@ -198,6 +243,10 @@ export default function DigitalSignatureModal({
   };
 
   const handlePointerUp = () => {
+    if (isDrawingRef.current && canvasRef.current) {
+      const liveTrimmed = trimCanvasToPng(canvasRef.current);
+      if (liveTrimmed) setDrawnPreview(liveTrimmed);
+    }
     isDrawingRef.current = false;
     lastPointRef.current = null;
   };
@@ -209,6 +258,10 @@ export default function DigitalSignatureModal({
     if (!ctx) return;
     ctx.clearRect(0, 0, canvas.width, canvas.height);
     setHasDrawn(false);
+    setDrawnPreview(null);
+    setSigScale(100);
+    setSigOffsetX(0);
+    setSigOffsetY(0);
   };
 
   const handleFileUpload = async (file: File | undefined) => {
@@ -222,6 +275,9 @@ export default function DigitalSignatureModal({
             preserveTransparency: true,
           });
       setUploadedPreview(processed);
+      setSigScale(100);
+      setSigOffsetX(0);
+      setSigOffsetY(0);
     } catch (err: any) {
       toast.error(err?.message || 'Gagal membaca gambar tanda tangan.');
     }
@@ -237,8 +293,8 @@ export default function DigitalSignatureModal({
   };
 
   const handleSave = async () => {
-    const dataUrl = getSelectedSignatureDataUrl();
-    if (!dataUrl) {
+    const rawDataUrl = getSelectedSignatureDataUrl();
+    if (!rawDataUrl) {
       toast.error('Silakan gambar atau unggah tanda tangan Anda terlebih dahulu.');
       return;
     }
@@ -246,13 +302,21 @@ export default function DigitalSignatureModal({
       toast.error('Sesi login tidak ditemukan.');
       return;
     }
-    if (dataUrl.length > 290_000) {
-      toast.error('Ukuran gambar tanda tangan terlalu besar. Gunakan gambar yang lebih sederhana.');
-      return;
-    }
 
     setIsSaving(true);
     try {
+      const dataUrl = await renderAdjustedSignatureToPng(
+        rawDataUrl,
+        sigScale,
+        sigOffsetX,
+        sigOffsetY
+      );
+
+      if (dataUrl.length > 290_000) {
+        toast.error('Ukuran gambar tanda tangan terlalu besar. Gunakan gambar yang lebih sederhana.');
+        setIsSaving(false);
+        return;
+      }
       try {
         await setDoc(doc(db, 'user_signatures', userUid), {
           uid: userUid,
@@ -304,8 +368,8 @@ export default function DigitalSignatureModal({
   const previewImg =
     tab === 'upload'
       ? uploadedPreview
-      : hasDrawn && canvasRef.current
-      ? undefined
+      : hasDrawn
+      ? drawnPreview
       : currentSignature;
 
   return (
@@ -446,9 +510,9 @@ export default function DigitalSignatureModal({
             </div>
           )}
 
-          {/* Watermark Preview Card */}
-          <div className="border border-[var(--border-color)] rounded-lg p-3 bg-[var(--bg-body)]">
-            <p className="text-[11px] font-semibold text-[var(--text-secondary)] mb-2">
+          {/* Watermark Preview Card + Size & Position Controls */}
+          <div className="border border-[var(--border-color)] rounded-lg p-3 bg-[var(--bg-body)] space-y-3">
+            <p className="text-[11px] font-semibold text-[var(--text-secondary)]">
               Pratinjau Watermark Sertifikasi pada Dokumen BA:
             </p>
             <div className="bg-white border border-gray-200 rounded p-3 flex flex-col items-center text-center max-w-[240px] mx-auto text-gray-900">
@@ -469,16 +533,22 @@ export default function DigitalSignatureModal({
                   </span>
                 </span>
               </div>
-              <div className="h-11 flex items-center justify-center">
+              <div className="w-[140px] h-[42px] flex items-center justify-center overflow-hidden my-0.5">
                 {previewImg ? (
                   <img
                     src={previewImg}
                     alt="Preview TTD"
-                    className="max-h-10 max-w-[140px] object-contain"
+                    className="max-h-[42px] max-w-[140px] object-contain"
+                    style={{
+                      transform:
+                        sigScale !== 100 || sigOffsetX !== 0 || sigOffsetY !== 0
+                          ? `translate(${sigOffsetX}px, ${sigOffsetY}px) scale(${sigScale / 100})`
+                          : undefined,
+                    }}
                   />
                 ) : (
                   <span className="text-[10px] italic text-gray-400">
-                    {hasDrawn ? '(Menggunakan goresan kanvas baru)' : 'Belum ada tanda tangan'}
+                    Belum ada tanda tangan
                   </span>
                 )}
               </div>
@@ -487,6 +557,82 @@ export default function DigitalSignatureModal({
               </p>
               <p className="text-[11px] underline font-medium">{userName}</p>
             </div>
+
+            {previewImg && (
+              <div className="pt-2 border-t border-[var(--border-color)] space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] font-semibold text-[var(--text-secondary)]">
+                    Atur Ukuran & Posisi Sebelum Simpan
+                  </span>
+                  {(sigScale !== 100 || sigOffsetX !== 0 || sigOffsetY !== 0) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSigScale(100);
+                        setSigOffsetX(0);
+                        setSigOffsetY(0);
+                      }}
+                      className="text-[11px] text-[var(--accent-color)] hover:underline"
+                    >
+                      Reset
+                    </button>
+                  )}
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                  <div>
+                    <div className="flex items-center justify-between text-[10.5px] text-[var(--text-muted)]">
+                      <span>Ukuran</span>
+                      <span className="font-mono tabular-nums text-[var(--text-primary)]">
+                        {sigScale}%
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={60}
+                      max={150}
+                      step={5}
+                      value={sigScale}
+                      onChange={(e) => setSigScale(Number(e.target.value))}
+                      className="w-full accent-[var(--accent-color)] cursor-pointer"
+                    />
+                  </div>
+                  <div>
+                    <div className="flex items-center justify-between text-[10.5px] text-[var(--text-muted)]">
+                      <span>Kiri / Kanan</span>
+                      <span className="font-mono tabular-nums text-[var(--text-primary)]">
+                        {sigOffsetX}px
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={-30}
+                      max={30}
+                      step={2}
+                      value={sigOffsetX}
+                      onChange={(e) => setSigOffsetX(Number(e.target.value))}
+                      className="w-full accent-[var(--accent-color)] cursor-pointer"
+                    />
+                  </div>
+                  <div>
+                    <div className="flex items-center justify-between text-[10.5px] text-[var(--text-muted)]">
+                      <span>Naik / Turun</span>
+                      <span className="font-mono tabular-nums text-[var(--text-primary)]">
+                        {sigOffsetY}px
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={-20}
+                      max={20}
+                      step={2}
+                      value={sigOffsetY}
+                      onChange={(e) => setSigOffsetY(Number(e.target.value))}
+                      className="w-full accent-[var(--accent-color)] cursor-pointer"
+                    />
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
         </div>
 

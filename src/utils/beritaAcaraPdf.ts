@@ -427,11 +427,17 @@ export async function exportBeritaAcaraToPdf(
   doc.text(closingText, marginLeft, y, { maxWidth: contentWidth, align: 'justify' });
   y += closingLines.length * 4.3 + 5;
 
-  // 8. Location & Date + Dynamic 3-Column Signers Grid
+  // 8. Location & Date + Dynamic Configurable Signers Grid
+  const topSpacingMm = Math.min(40, Math.max(0, Number(data.signature_top_spacing) || 0)) * 0.26;
+  y += topSpacingMm;
+
   const signers = data.signers || [];
-  const signerColGap = 8;
-  const signerColW = (contentWidth - signerColGap * 2) / 3;
-  const totalSignerRows = Math.ceil(signers.length / 3);
+  const cols = Math.min(4, Math.max(1, Number(data.signature_columns) || 3));
+  const align = data.signature_align || 'left';
+  const globalScale = Math.min(180, Math.max(60, Number(data.signature_scale) || 100));
+  const signerColGap = cols >= 4 ? 5 : 8;
+  const signerColW = (contentWidth - signerColGap * (cols - 1)) / cols;
+  const totalSignerRows = Math.ceil(signers.length / cols);
   const estimatedSignBlockH = 8 + totalSignerRows * 34;
 
   // Keep Location/Date + first signer row together at minimum, or entire block if it fits on a fresh page
@@ -452,16 +458,37 @@ export async function exportBeritaAcaraToPdf(
 
   if (signers.length > 0) {
     for (let r = 0; r < totalSignerRows; r++) {
-      const rowSigners = signers.slice(r * 3, r * 3 + 3);
+      const rowSigners = signers.slice(r * cols, r * cols + cols);
       const hasCertifiedInRow = rowSigners.some((s) => s.is_certified && s.signature_image);
-      const rowHeight = hasCertifiedInRow ? 39 : 33;
+      const maxScaleInRow = rowSigners.reduce((maxS, s) => {
+        const sPct = Math.min(180, Math.max(60, Number(s.signature_scale) || globalScale));
+        return Math.max(maxS, sPct / 100);
+      }, 1);
+      const baseBoxH = hasCertifiedInRow ? 11.5 : 14;
+      const extraBoxH = Math.max(0, (maxScaleInRow - 1) * baseBoxH);
+      const rowHeight = (hasCertifiedInRow ? 39 : 33) + extraBoxH;
       y = ensureSpace(y, rowHeight);
+
+      const rowTotalW = rowSigners.length * signerColW + Math.max(0, rowSigners.length - 1) * signerColGap;
+      let rowStartX = marginLeft;
+      if (align === 'center') {
+        rowStartX = marginLeft + (contentWidth - rowTotalW) / 2;
+      } else if (align === 'right') {
+        rowStartX = marginLeft + (contentWidth - rowTotalW);
+      }
 
       for (let c = 0; c < rowSigners.length; c++) {
         const signer = rowSigners[c];
-        const colLeftX = marginLeft + c * (signerColW + signerColGap);
+        const colLeftX = rowStartX + c * (signerColW + signerColGap);
         const colCenterX = colLeftX + signerColW / 2;
         const isCertified = Boolean(signer.is_certified && signer.signature_image);
+        const scalePct = Math.min(
+          180,
+          Math.max(60, Number(signer.signature_scale) || globalScale)
+        );
+        const sFactor = scalePct / 100;
+        const dxMm = Math.min(30, Math.max(-30, Number(signer.signature_offset_x) || 0)) * 0.26;
+        const dyMm = Math.min(20, Math.max(-20, Number(signer.signature_offset_y) || 0)) * 0.26;
 
         // Role label
         doc.setFont('helvetica', 'normal');
@@ -495,16 +522,17 @@ export async function exportBeritaAcaraToPdf(
           doc.setTextColor(15, 23, 42);
           doc.text('CERTIFIED', badgeRightX, badgeY, { align: 'right' });
 
-          // Signature image centered
+          // Signature image centered with custom scale & offset
+          const certAreaH = 11.5 * Math.max(1, maxScaleInRow);
           const sigImg = await loadImageForPdf(signer.signature_image);
           if (sigImg) {
-            const maxSigW = Math.min(34, signerColW - 4);
-            const maxSigH = 11.5;
+            const maxSigW = Math.min(signerColW - 2, 34 * sFactor);
+            const maxSigH = 11.5 * sFactor;
             const sRatio = Math.min(maxSigW / sigImg.width, maxSigH / sigImg.height);
             const sW = sigImg.width * sRatio;
             const sH = sigImg.height * sRatio;
-            const sX = colCenterX - sW / 2;
-            const sY = y + 6.5 + (maxSigH - sH) / 2;
+            const sX = colCenterX - sW / 2 + dxMm;
+            const sY = y + 6.5 + (certAreaH - sH) / 2 + dyMm;
             doc.addImage(sigImg.dataUrl, sigImg.format, sX, sY, sW, sH);
           }
 
@@ -515,26 +543,27 @@ export async function exportBeritaAcaraToPdf(
           doc.text(
             `Signed: ${signer.signed_at_display || '-'}`,
             colCenterX,
-            y + 21.2,
+            y + 21.2 + extraBoxH,
             { align: 'center', maxWidth: signerColW + 4 }
           );
         } else if (signer.signature_image) {
-          // Manual signature image box (between y + 2 and y + 17)
+          // Manual signature image box with custom scale & offset
+          const manualAreaH = 14 * Math.max(1, maxScaleInRow);
           const sigImg = await loadImageForPdf(signer.signature_image);
           if (sigImg) {
-            const maxSigW = Math.min(36, signerColW - 4);
-            const maxSigH = 14;
+            const maxSigW = Math.min(signerColW - 2, 36 * sFactor);
+            const maxSigH = 14 * sFactor;
             const sRatio = Math.min(maxSigW / sigImg.width, maxSigH / sigImg.height);
             const sW = sigImg.width * sRatio;
             const sH = sigImg.height * sRatio;
-            const sX = colCenterX - sW / 2;
-            const sY = y + 2 + (maxSigH - sH) / 2;
+            const sX = colCenterX - sW / 2 + dxMm;
+            const sY = y + 2 + (manualAreaH - sH) / 2 + dyMm;
             doc.addImage(sigImg.dataUrl, sigImg.format, sX, sY, sW, sH);
           }
         }
 
         // Signer name (underlined)
-        const nameY = hasCertifiedInRow ? y + 26.2 : y + 20;
+        const nameY = (hasCertifiedInRow ? y + 26.2 : y + 20) + extraBoxH;
         const displayName = signer.name || '................................';
         doc.setFont('helvetica', 'bold');
         doc.setFontSize(9.2);
@@ -571,6 +600,19 @@ export async function exportBeritaAcaraToPdf(
   // ==================== PAGE 2 (SEPARATE PAGE): LAMPIRAN & SUBJECT EMAIL ====================
   doc.addPage();
   y = marginTop;
+
+  if (logoImg) {
+    const logoHeight = 9.5;
+    const logoWidth = Math.min(55, logoHeight * (logoImg.width / logoImg.height));
+    doc.addImage(logoImg.dataUrl, logoImg.format, marginLeft, y, logoWidth, logoHeight);
+    y += logoHeight + 6;
+  } else {
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(16);
+    doc.setTextColor(70, 137, 189);
+    doc.text('SIRCLO', marginLeft, y + 6);
+    y += 14;
+  }
 
   doc.setFont('helvetica', 'bold');
   doc.setFontSize(10.5);

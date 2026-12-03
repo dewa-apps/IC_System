@@ -1895,7 +1895,10 @@ export default function App() {
           if (notif.jadwal_id) {
             dedupKey = `jadwal_${notif.jadwal_id}_${notif.recipient}`;
           } else if (notif.ba_id) {
-            dedupKey = `ba_${notif.ba_id}_${notif.type}_${notif.recipient}`;
+            dedupKey =
+              notif.id.startsWith('ba_sign_') || notif.id.startsWith('ba_signed_')
+                ? notif.id
+                : `ba_${notif.ba_id}_${notif.type}_${notif.recipient}`;
           } else if (notif.task_display_id) {
             dedupKey = `task_${notif.task_display_id}_${notif.type}_${notif.recipient}`;
           } else {

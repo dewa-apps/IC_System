@@ -196,6 +196,9 @@ export interface BeritaAcaraSigner {
   signed_by_uid?: string;
   signed_by_email?: string;
   is_certified?: boolean;
+  signature_scale?: number;
+  signature_offset_x?: number;
+  signature_offset_y?: number;
 }
 
 export interface UserSignature {
@@ -248,6 +251,10 @@ export interface BeritaAcara {
   sirclo_parties: BeritaAcaraPartyGroup[];
   external_parties: BeritaAcaraPartyGroup[];
   signers: BeritaAcaraSigner[];
+  signature_columns?: 1 | 2 | 3 | 4;
+  signature_align?: 'left' | 'center' | 'right';
+  signature_scale?: number;
+  signature_top_spacing?: number;
   summary_mode: 'table' | 'image' | 'both';
   summary_tables: BeritaAcaraTableBlock[];
   summary_images: BeritaAcaraImageItem[];

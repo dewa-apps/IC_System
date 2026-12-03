@@ -8,6 +8,7 @@ Aplikasi Anda sekarang memiliki Endpoint Webhook `POST /api/webhooks/email-task`
 - Memberikan Task ID berurutan (`IC-000XX`)
 - Melengkapi *Division* sesuai riwayat task Requestor sebelumnya
 - Menyimpan detail metadata email (`email_thread_id`, `email_message_id`, `email_subject`, `email_from`, `email_to`, `email_cc`) agar aplikasi dapat menampilkan info asal email dan mengirim **Reply All** saat task di-assign atau dibalas manual.
+- Mengubah status task menjadi **`DONE`** otomatis ketika ditemukan `#Done#` di thread email yang memiliki `#task#`, sekaligus mengisi **Assignee** secara otomatis apabila masih kosong dan email pengirim `#Done#` terdaftar di daftar **Users** aplikasi (tercatat di **Activity Log** tanpa mengirim email otomatis).
 
 > **Catatan Server**: Jika sebelumnya Anda menghapus file `firebase-applet-config.json`, harap jalankan Firebase setup kembali karena file tersebut terhapus di lingkungan pengembangan. Aplikasi saat ini menggunakan konfigurasi demo.
 
@@ -41,36 +42,49 @@ function processEmailTasks() {
     processedLabel = GmailApp.createLabel(labelName);
   }
 
-  // Cari thread yang ditujukan ke grup, ada #task# atau #parent_task# dan BELUM dilabeli
-  // Ini termasuk email di Kotak Masuk (Inbox) maupun Terkirim (Sent)
-  var query = 'to:inventorycontrol@sirclo.com ("#task#" OR "#parent_task#") -label:' + labelName;
-
-  var threads = GmailApp.search(query);
-  
-  if (threads.length === 0) {
-    return;
+  var doneLabelName = "IC-Task-Done";
+  var doneLabel = GmailApp.getUserLabelByName(doneLabelName);
+  if (!doneLabel) {
+    doneLabel = GmailApp.createLabel(doneLabelName);
   }
-  
+
   // URL untuk endpoint webhook di server kita
   // Karena script dijalankan dari luar (Apps Script), Anda harus menggunakan URL public (misalnya Vercel Anda).
   // Jangan gunakan URL Dev AI Studio karena diproteksi oleh proxy autentikasi Google.
   var webhookUrl = "https://ic-system.vercel.app/api/webhooks/email-task";
   var secretKey = "SIRCLO_INVENTORY_SECRET_TASK";
+
+  // Cari thread yang ditujukan ke grup, ada #task# atau #parent_task# dan BELUM dilabeli
+  // Ini termasuk email di Kotak Masuk (Inbox) maupun Terkirim (Sent)
+  var query = 'to:inventorycontrol@sirclo.com ("#task#" OR "#parent_task#") -label:' + labelName;
+  var threads = GmailApp.search(query);
+  var candidateDoneThreads = [];
+  var candidateDoneMap = {};
   
   for (var i = 0; i < threads.length; i++) {
     var thread = threads[i];
     var messages = thread.getMessages();
     var firstMessage = messages[0];
     
-    // Cari pesan balasan mana yang menyertakan teks #task# atau #parent_task#
+    // Cari pesan balasan mana yang menyertakan teks #task# atau #parent_task# pada isi aslinya (bukan kutipan reply)
     var taskMessage = null;
     var taskMessageIndex = -1;
     for (var j = messages.length - 1; j >= 0; j--) {
-      var body = messages[j].getPlainBody() || messages[j].getBody();
-      if (body.indexOf("#task#") !== -1 || body.indexOf("#parent_task#") !== -1 || body.indexOf("#subtask#") !== -1) {
+      var ownBody = extractOwnEmailBody(messages[j].getPlainBody() || "");
+      if (/#(?:task|parent_task|subtask)#/i.test(ownBody)) {
         taskMessage = messages[j];
         taskMessageIndex = j;
         break;
+      }
+    }
+    if (!taskMessage) {
+      for (var j2 = messages.length - 1; j2 >= 0; j2--) {
+        var rawBody = messages[j2].getPlainBody() || messages[j2].getBody();
+        if (/#(?:task|parent_task|subtask)#/i.test(rawBody)) {
+          taskMessage = messages[j2];
+          taskMessageIndex = j2;
+          break;
+        }
       }
     }
     
@@ -221,6 +235,10 @@ function processEmailTasks() {
            }
            // Tandai dengan label agar script tidak mengeksekusinya lagi di menit berikutnya
            thread.addLabel(processedLabel);
+           if (!candidateDoneMap[thread.getId()] && threadHasDoneHashtag(messages)) {
+             candidateDoneMap[thread.getId()] = true;
+             candidateDoneThreads.push(thread);
+           }
         } else {
            Logger.log("Gagal memproses Task: " + result.message);
         }
@@ -229,6 +247,86 @@ function processEmailTasks() {
       }
     } catch (e) {
       Logger.log("Error Thread " + thread.getId() + " - " + e.toString());
+    }
+  }
+
+  // Jalankan pengecekan #Done# pada thread yang sudah punya #task# / IC-Task-Created
+  processDoneEmailTasks(webhookUrl, secretKey, labelName, doneLabelName, doneLabel, candidateDoneThreads);
+}
+
+function processDoneEmailTasks(webhookUrl, secretKey, createdLabelName, doneLabelName, doneLabel, candidateDoneThreads) {
+  var doneQuery = '(label:' + createdLabelName + ' OR (to:inventorycontrol@sirclo.com "#task#")) "#done#" -label:' + doneLabelName;
+  var searchThreads = GmailApp.search(doneQuery);
+  var seenThreadIds = {};
+  var allThreads = [];
+
+  for (var c = 0; c < candidateDoneThreads.length; c++) {
+    var cThread = candidateDoneThreads[c];
+    var cId = cThread.getId();
+    if (!seenThreadIds[cId]) {
+      seenThreadIds[cId] = true;
+      allThreads.push(cThread);
+    }
+  }
+
+  for (var s = 0; s < searchThreads.length; s++) {
+    var sThread = searchThreads[s];
+    var sId = sThread.getId();
+    if (!seenThreadIds[sId]) {
+      seenThreadIds[sId] = true;
+      allThreads.push(sThread);
+    }
+  }
+
+  for (var i = 0; i < allThreads.length; i++) {
+    var thread = allThreads[i];
+    if (threadHasLabelName(thread, doneLabelName)) {
+      continue;
+    }
+
+    var messages = thread.getMessages();
+    var hasCreatedOrTask = threadHasLabelName(thread, createdLabelName) || threadHasTaskHashtag(messages);
+    if (!hasCreatedOrTask) {
+      continue;
+    }
+
+    var doneMessage = findFirstDoneMessage(messages);
+    if (!doneMessage) {
+      // Jika #Done# hanya ada di teks kutipan yang tidak valid, tandai agar tidak di-loop terus
+      thread.addLabel(doneLabel);
+      continue;
+    }
+
+    var payload = {
+      secret: secretKey,
+      action: "mark_done",
+      email_thread_id: thread.getId(),
+      done_by_email: doneMessage.getFrom(),
+      done_message_id: doneMessage.getId()
+    };
+
+    try {
+      var response = UrlFetchApp.fetch(webhookUrl, {
+        method: "post",
+        contentType: "application/json",
+        payload: JSON.stringify(payload),
+        muteHttpExceptions: true
+      });
+      var responseText = response.getContentText();
+      Logger.log("Response #Done# Backend: " + responseText);
+      try {
+        var result = JSON.parse(responseText);
+        if (result.success) {
+          Logger.log("Sukses update DONE task: " + (result.display_id || result.id));
+          thread.addLabel(doneLabel);
+        } else {
+          Logger.log("Belum bisa mark DONE (" + thread.getId() + "): " + result.message);
+        }
+      } catch (parseErr) {
+        Logger.log("Respon #Done# backend bukan JSON valid: " + responseText);
+      }
+    } catch (err) {
+      Logger.log("Error #Done# Thread " + thread.getId() + " - " + err.toString());
     }
   }
 }
@@ -264,13 +362,13 @@ function addWorkingDays(startDate, days) {
 
 function cleanTagValue(raw) {
   return String(raw || "")
-    .replace(/\s+#(?:task|category|priority|subtask|parent_task)#.*$/i, "")
+    .replace(/\s+#(?:task|category|priority|subtask|parent_task|done)#.*$/i, "")
     .replace(/[*_]+$/g, "")
     .trim();
 }
 
 function isDirectiveTagLine(line) {
-  return /^[ \t]*[*_]*#(?:task|category|priority|subtask|parent_task)#/i.test(line || "");
+  return /^[ \t]*[*_]*#(?:task|category|priority|subtask|parent_task|done)#/i.test(line || "");
 }
 
 function isReplyQuoteBoundary(lines, index) {
@@ -317,7 +415,7 @@ function extractTaskDescription(bodyText) {
     if (lineMatch) {
       startIdx = i;
       inlineText = (lineMatch[1] || "")
-        .replace(/\s*#(?:category|priority|subtask|parent_task)#.*$/i, "")
+        .replace(/\s*#(?:category|priority|subtask|parent_task|done)#.*$/i, "")
         .trim();
       break;
     }
@@ -347,7 +445,7 @@ function extractTaskDescription(bodyText) {
       continue;
     }
 
-    var cleanLine = trimmedLine.replace(/\s*#(?:category|priority|subtask|parent_task)#.*$/i, "").trim();
+    var cleanLine = trimmedLine.replace(/\s*#(?:category|priority|subtask|parent_task|done)#.*$/i, "").trim();
     if (cleanLine) {
       currentLines.push(cleanLine);
     }
@@ -369,6 +467,63 @@ function extractTaskDescription(bodyText) {
   return paragraphs.map(function(p) {
     return "<p>" + formatPlainParagraphToHtml(p) + "</p>";
   }).join("");
+}
+
+function extractOwnEmailBody(bodyText) {
+  var normalized = String(bodyText || "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  var lines = normalized.split("\n");
+  var ownLines = [];
+
+  for (var i = 0; i < lines.length; i++) {
+    if (isReplyQuoteBoundary(lines, i)) {
+      break;
+    }
+    ownLines.push(lines[i]);
+  }
+
+  return ownLines.join("\n");
+}
+
+function hasTaskHashtag(ownBody) {
+  return /#task#/i.test(ownBody || "");
+}
+
+function hasDoneHashtag(ownBody) {
+  return /#done#/i.test(ownBody || "");
+}
+
+function threadHasLabelName(thread, targetLabelName) {
+  var labels = thread.getLabels();
+  for (var i = 0; i < labels.length; i++) {
+    if (labels[i].getName() === targetLabelName) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function threadHasTaskHashtag(messages) {
+  for (var i = 0; i < messages.length; i++) {
+    var ownBody = extractOwnEmailBody(messages[i].getPlainBody() || "");
+    if (hasTaskHashtag(ownBody)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function threadHasDoneHashtag(messages) {
+  return findFirstDoneMessage(messages) !== null;
+}
+
+function findFirstDoneMessage(messages) {
+  for (var i = 0; i < messages.length; i++) {
+    var ownBody = extractOwnEmailBody(messages[i].getPlainBody() || "");
+    if (hasDoneHashtag(ownBody)) {
+      return messages[i];
+    }
+  }
+  return null;
 }
 
 function mergeEmailHeaders(headerList) {
@@ -416,6 +571,10 @@ Dengan ini:
    - Ketika **Assignee** diisi/diubah (dari modal edit task maupun dropdown list) pada task yang berasal dari email, aplikasi otomatis memunculkan **Pop-up Konfirmasi Reply All** berisi detail **Sub Email**, **To** (`From` asli), **CC** (`To` asli + `CC` asli khusus domain `@sirclo.com` — email di luar `@sirclo.com` otomatis di-takeout), dan template HTML **Update Progress Request** (lengkap dengan tabel detail tiket & tombol **Lihat Dashboard**).
    - Di dalam form detail task (di bawah input **Assignee**), kolom **Email** pada tabel task (sebelum kolom **Assignee**), dan kartu pada tampilan **Board** tersedia tombol **Reply All** manual.
    - Pastikan **Google Apps Script Web App (`google-apps-script/code.gs`)** sudah di-deploy ulang dengan versi terbaru yang memiliki handler `replyAllEmail` (menggunakan `message.reply()` + filter CC khusus `@sirclo.com` dan fallback otomatis ke `MailApp.sendEmail`).
+4. **Update Status ke `DONE` Otomatis via `#Done#`**:
+   - Jika pada thread email yang sudah memiliki `#task#` (berlabel `IC-Task-Created`) terdapat balasan berisi `#Done#`, GAS membaca isi pesan non-kutipan (*non-quoted body*), mengidentifikasi pengirim pertama yang menuliskan `#Done#`, lalu mengirim `action: "mark_done"` ke webhook dengan `email_thread_id` dan `done_by_email`.
+   - Webhook mencari task terkait berdasarkan `email_thread_id`, mengubah `status` menjadi `DONE`, dan apabila `assignee` masih kosong maka otomatis mengisi `assignee` menggunakan nama user jika email pengirim `#Done#` terdaftar pada koleksi **Users** aplikasi (jika belum terdaftar, `assignee` tetap kosong).
+   - Perubahan dicatat di **Activity Log** task tanpa mengirim email otomatis, lalu thread Gmail diberi label `IC-Task-Done` agar tidak diproses ulang.
 
 ### Opsi B: Menggunakan Sistem User Baru (Akun Layanan)
 Langkah ini cukup rapi tetapi membutuhkan akun (dan berpotensi biaya lisensi Workspace) tambahan:

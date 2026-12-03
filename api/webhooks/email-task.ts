@@ -50,15 +50,11 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
   }
 
   try {
-    const { secret, taskData } = req.body;
+    const { secret, action, taskData } = req.body;
     
     // Simple secret check
     if (secret !== "SIRCLO_INVENTORY_SECRET_TASK") {
       return res.status(403).json({ error: "Unauthorized" });
-    }
-
-    if (!taskData) {
-      return res.status(400).json({ error: "No taskData provided" });
     }
 
     let db: admin.firestore.Firestore;
@@ -67,6 +63,161 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       db = getFirestore(undefined, dbId);
     } else {
       db = admin.firestore();
+    }
+
+    const requestedAction = String(action || taskData?.action || "create").trim().toLowerCase();
+
+    const extractEmailAndName = (rawSender: unknown) => {
+      const raw = String(rawSender || "").trim();
+      if (!raw) return { email: "", rawEmail: "", displayName: "" };
+      const angleMatch = raw.match(/<([^>]+)>/);
+      const rawEmail = (angleMatch ? angleMatch[1] : raw).trim();
+      const email = rawEmail.includes("@") ? rawEmail.toLowerCase() : "";
+      let displayName = "";
+      if (angleMatch) {
+        displayName = raw.split("<")[0].replace(/['"]/g, "").trim();
+      }
+      if (!displayName && !raw.includes("@")) {
+        displayName = raw.replace(/['"]/g, "").trim();
+      }
+      return { email, rawEmail, displayName };
+    };
+
+    const findRegisteredUserByEmail = async (
+      rawEmailInput: string
+    ): Promise<{ id: string; name?: string; email?: string; [key: string]: any } | null> => {
+      const cleanLower = rawEmailInput.trim().toLowerCase();
+      if (!cleanLower || !cleanLower.includes("@")) return null;
+
+      try {
+        const directSnap = await db.collection("users").doc(cleanLower).get();
+        if (directSnap.exists && directSnap.data()?.name) {
+          return { id: directSnap.id, ...(directSnap.data() as Record<string, any>) };
+        }
+
+        const lowerSnap = await db.collection("users")
+          .where("email", "==", cleanLower)
+          .limit(1)
+          .get();
+        if (!lowerSnap.empty && lowerSnap.docs[0].data()?.name) {
+          return { id: lowerSnap.docs[0].id, ...(lowerSnap.docs[0].data() as Record<string, any>) };
+        }
+
+        const rawTrimmed = rawEmailInput.trim();
+        if (rawTrimmed !== cleanLower) {
+          const rawSnap = await db.collection("users")
+            .where("email", "==", rawTrimmed)
+            .limit(1)
+            .get();
+          if (!rawSnap.empty && rawSnap.docs[0].data()?.name) {
+            return { id: rawSnap.docs[0].id, ...(rawSnap.docs[0].data() as Record<string, any>) };
+          }
+        }
+      } catch (userLookupErr) {
+        console.error("Error finding user by email:", userLookupErr);
+      }
+      return null;
+    };
+
+    if (requestedAction === "mark_done") {
+      const threadId = String(
+        req.body.email_thread_id ||
+        req.body.thread_id ||
+        req.body.threadId ||
+        taskData?.email_thread_id ||
+        taskData?.thread_id ||
+        taskData?.threadId ||
+        ""
+      ).trim();
+
+      const doneByRaw =
+        req.body.done_by_email ||
+        req.body.doneByEmail ||
+        req.body.done_by ||
+        req.body.sender ||
+        taskData?.done_by_email ||
+        taskData?.done_by ||
+        taskData?.from ||
+        "";
+
+      if (!threadId) {
+        return res.status(400).json({ success: false, message: "email_thread_id wajib diisi untuk mark_done." });
+      }
+
+      const existingTaskSnap = await db.collection("tasks")
+        .where("email_thread_id", "==", threadId)
+        .limit(1)
+        .get();
+
+      if (existingTaskSnap.empty) {
+        return res.status(200).json({
+          success: false,
+          code: "TASK_NOT_FOUND",
+          message: `Task dengan email_thread_id ${threadId} belum ditemukan di database.`
+        });
+      }
+
+      const taskDoc = existingTaskSnap.docs[0];
+      const existingTask = taskDoc.data();
+      const currentStatus = String(existingTask.status || "TODO");
+      const currentAssignee = String(existingTask.assignee || "").trim();
+
+      const { email: doneEmail, rawEmail: doneRawEmail, displayName: doneDisplayName } = extractEmailAndName(doneByRaw);
+      const matchedUser = doneEmail ? await findRegisteredUserByEmail(doneRawEmail || doneEmail) : null;
+      const matchedUserName = matchedUser?.name ? String(matchedUser.name).trim() : "";
+
+      const updates: Record<string, any> = {};
+      const logDetails: string[] = [];
+
+      if (currentStatus !== "DONE") {
+        updates.status = "DONE";
+        logDetails.push(`Status changed from '${currentStatus}' to 'DONE' via email (#Done#)`);
+      }
+
+      if (!currentAssignee && matchedUserName) {
+        updates.assignee = matchedUserName;
+        logDetails.push(`Assignee auto-assigned to '${matchedUserName}' (${doneEmail})`);
+      } else if (!currentAssignee && !matchedUserName) {
+        logDetails.push(
+          `Assignee tetap kosong (${doneEmail || doneDisplayName || "pengirim"} belum terdaftar di Users)`
+        );
+      }
+
+      if (updates.status || updates.assignee) {
+        updates.updated_at = admin.firestore.FieldValue.serverTimestamp();
+        await taskDoc.ref.update(updates);
+
+        try {
+          await db.collection("activity_log").add({
+            task_id: taskDoc.id,
+            user: matchedUserName || doneDisplayName || doneEmail || "Email User",
+            action: "Updated task via Email",
+            details: logDetails.join("\n"),
+            created_at: admin.firestore.FieldValue.serverTimestamp()
+          });
+        } catch (logError) {
+          console.error("Error creating activity log for #Done#:", logError);
+        }
+      }
+
+      return res.status(200).json({
+        success: true,
+        id: taskDoc.id,
+        display_id: existingTask.display_id || "",
+        status: updates.status || currentStatus,
+        assignee: updates.assignee || currentAssignee,
+        updated_status: Boolean(updates.status),
+        updated_assignee: Boolean(updates.assignee),
+        matched_user: matchedUserName || null,
+        message:
+          updates.status || updates.assignee
+            ? "Task berhasil diperbarui melalui #Done#."
+            : "Task sudah berstatus DONE."
+      });
+    }
+
+    if (!taskData) {
+      return res.status(400).json({ error: "No taskData provided" });
     }
     
     // Find division based on requestor
@@ -217,7 +368,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           if (keptLines.length > 0) keptLines.push("");
           continue;
         }
-        if (/^[*_]*#(?:task|category|priority|subtask|parent_task)#/i.test(line)) break;
+        if (/^[*_]*#(?:task|category|priority|subtask|parent_task|done)#/i.test(line)) break;
         if (/^>/.test(line) || /^--\s*$/.test(lines[i])) break;
         if (/^-{4,}\s*(?:Original Message|Forwarded message)\s*-{4,}/i.test(line)) break;
         if (/^(?:On|Pada)\s+.{3,160}(?:wrote|menulis)\s*:\s*$/i.test(line)) break;
@@ -228,7 +379,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         const nextLine = (lines[i + 1] || "").replace(/\u00a0|\u202f/g, " ").trim();
         if (nextLine && /^(?:On|Pada)\s+/i.test(line) && /(?:wrote|menulis)\s*:\s*$/i.test(nextLine)) break;
 
-        const withoutInlineTag = line.replace(/\s*#(?:category|priority|subtask|parent_task)#.*$/i, "").trim();
+        const withoutInlineTag = line.replace(/\s*#(?:category|priority|subtask|parent_task|done)#.*$/i, "").trim();
         if (withoutInlineTag) keptLines.push(withoutInlineTag);
         if (withoutInlineTag !== line) break;
       }

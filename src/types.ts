@@ -229,6 +229,53 @@ export interface BeritaAcaraDropdownOption {
   code: string;
 }
 
+export type BeritaAcaraStatus = 'DRAFT' | 'FINAL' | 'REVISION_REQUESTED' | 'VOID';
+
+export type BeritaAcaraLinkedSourceType = 'task' | 'jadwal' | 'klaim';
+
+export interface BeritaAcaraPreset {
+  id: string;
+  name: string;
+  subject_name: string;
+  subject_code?: string;
+  external_party_type?: string;
+  external_party_name: string;
+  external_party_code?: string;
+  sirclo_parties: BeritaAcaraPartyGroup[];
+  external_parties: BeritaAcaraPartyGroup[];
+  signers: BeritaAcaraSigner[];
+  signature_columns?: 1 | 2 | 3 | 4;
+  signature_align?: 'left' | 'center' | 'right';
+  signature_scale?: number;
+  signature_top_spacing?: number;
+  intro_purpose_text?: string;
+  closing_text?: string;
+  created_by?: string;
+  updated_at?: string;
+}
+
+export interface BeritaAcaraPrefillData {
+  key: string;
+  process_name?: string;
+  subject_name?: string;
+  subject_code?: string;
+  external_party_type?: string;
+  external_party_name?: string;
+  external_party_code?: string;
+  ba_date?: string;
+  reconciliation_start_date?: string;
+  reconciliation_end_date?: string;
+  intro_purpose_text?: string;
+  email_subject?: string;
+  summary_tables?: BeritaAcaraTableBlock[];
+  linked_source_type?: BeritaAcaraLinkedSourceType;
+  linked_source_id?: string;
+  linked_source_display_id?: string;
+  linked_source_label?: string;
+  linked_klaim_id?: string;
+  linked_klaim_display_id?: string;
+}
+
 export interface BeritaAcara {
   id: string;
   ba_number: string;
@@ -262,7 +309,20 @@ export interface BeritaAcara {
   attachment_tables: BeritaAcaraTableBlock[];
   attachment_images: BeritaAcaraImageItem[];
   email_subject: string;
-  status: 'DRAFT' | 'FINAL';
+  status: BeritaAcaraStatus;
+  revision_note?: string;
+  revision_requested_by?: string;
+  revision_requested_by_email?: string;
+  revision_requested_at?: string;
+  void_reason?: string;
+  voided_at?: string;
+  voided_by?: string;
+  linked_source_type?: BeritaAcaraLinkedSourceType;
+  linked_source_id?: string;
+  linked_source_display_id?: string;
+  linked_source_label?: string;
+  linked_klaim_id?: string;
+  linked_klaim_display_id?: string;
   authorId: string;
   created_by: string;
   created_at?: any;

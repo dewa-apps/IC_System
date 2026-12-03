@@ -2,7 +2,7 @@ import React, { useState, useMemo, forwardRef, useImperativeHandle } from 'react
 import { DataListJadwal } from '../types';
 import { collection, addDoc, updateDoc, deleteDoc, doc, serverTimestamp, setDoc, arrayUnion } from 'firebase/firestore';
 import { db, auth } from '../firebase';
-import { Search, Plus, Trash2, Edit2, ExternalLink, ChevronUp, ChevronDown, ListIcon, X, ChevronLeft, ChevronRight, Filter, Calendar, Download } from 'lucide-react';
+import { Search, Plus, Trash2, Edit2, ExternalLink, ChevronUp, ChevronDown, ListIcon, X, ChevronLeft, ChevronRight, Filter, Calendar, Download, FileText } from 'lucide-react';
 
 const formatDateSafely = (dateVal: any, isTime: boolean = false) => {
   if (!dateVal) return '';
@@ -39,6 +39,7 @@ interface DataListJadwalViewProps {
     wh_name_jadwal: string[];
     wh_partner_jadwal: string[];
   };
+  onCreateBa?: (jadwal: DataListJadwal) => void;
 }
 
 const getPageNumbers = (current: number, total: number) => {
@@ -57,7 +58,7 @@ const JADWAL_STATUS_OPTIONS = [
   { value: 'Done', label: 'Done' }
 ];
 
-const DataListJadwalView = forwardRef<DataListJadwalViewRef, DataListJadwalViewProps>(({ dataJadwal, searchQuery, onClearSearch, metadataOptions }, ref) => {
+const DataListJadwalView = forwardRef<DataListJadwalViewRef, DataListJadwalViewProps>(({ dataJadwal, searchQuery, onClearSearch, metadataOptions, onCreateBa }, ref) => {
   
   // Filters
   const [selectedTypes, setSelectedTypes] = useState<string[]>([]);
@@ -1273,20 +1274,39 @@ const DataListJadwalView = forwardRef<DataListJadwalViewRef, DataListJadwalViewP
               </div>
             </div>
 
-            <div className="px-6 py-4 border-t border-[var(--border-color)] bg-[var(--bg-secondary)] flex justify-end gap-2 shrink-0 rounded-b-lg">
-              <button 
-                onClick={closeModal}
-                className="px-4 py-2 border border-[var(--border-color)] text-[var(--text-primary)] rounded hover:bg-[var(--bg-primary)] transition-colors text-sm font-medium"
-              >
-                Cancel
-              </button>
-              <button 
-                onClick={handleSave}
-                disabled={isSaving}
-                className="btn-primary"
-              >
-                {isSaving ? 'Saving...' : 'Save Jadwal'}
-              </button>
+            <div className="px-6 py-4 border-t border-[var(--border-color)] bg-[var(--bg-secondary)] flex items-center justify-between gap-2 shrink-0 rounded-b-lg">
+              <div>
+                {editingJadwal && onCreateBa && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const target: DataListJadwal = { ...editingJadwal, ...formData };
+                      closeModal();
+                      onCreateBa(target);
+                    }}
+                    className="px-3.5 py-2 border border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 rounded hover:bg-emerald-500/20 transition-colors text-sm font-semibold flex items-center gap-1.5"
+                    title="Buat Berita Acara dari data Jadwal ini"
+                  >
+                    <FileText className="w-4 h-4" />
+                    Buat BA
+                  </button>
+                )}
+              </div>
+              <div className="flex items-center gap-2">
+                <button 
+                  onClick={closeModal}
+                  className="px-4 py-2 border border-[var(--border-color)] text-[var(--text-primary)] rounded hover:bg-[var(--bg-primary)] transition-colors text-sm font-medium"
+                >
+                  Cancel
+                </button>
+                <button 
+                  onClick={handleSave}
+                  disabled={isSaving}
+                  className="btn-primary"
+                >
+                  {isSaving ? 'Saving...' : 'Save Jadwal'}
+                </button>
+              </div>
             </div>
           </div>
         </div>

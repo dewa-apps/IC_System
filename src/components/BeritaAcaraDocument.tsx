@@ -181,6 +181,8 @@ export default function BeritaAcaraDocument({
     (data.attachment_tables && data.attachment_tables.length > 0) ||
     (data.attachment_images && data.attachment_images.length > 0);
 
+  const isVoid = data.status === 'VOID';
+
   return (
     <div
       id="ba-print-document"
@@ -192,10 +194,29 @@ export default function BeritaAcaraDocument({
         <div className="no-print flex items-center justify-between w-[794px] max-w-full mx-auto mb-1.5 px-1 text-[11px] font-semibold text-[var(--text-muted)]">
           <span>Halaman 1 — Berita Acara</span>
         </div>
-        <div className="ba-a4-sheet bg-white text-gray-900 w-[794px] max-w-full mx-auto px-12 py-10 shadow-sm border border-gray-200 min-h-[1080px] print:min-h-0">
+        <div className="ba-a4-sheet relative overflow-hidden bg-white text-gray-900 w-[794px] max-w-full mx-auto px-12 py-10 shadow-sm border border-gray-200 min-h-[1080px] print:min-h-0">
+          {isVoid && (
+            <div className="pointer-events-none select-none absolute inset-0 flex items-center justify-center z-20">
+              <div className="-rotate-24 border-4 border-red-600/35 text-red-600/30 font-black text-5xl tracking-[0.2em] px-8 py-3 uppercase">
+                VOID / DIBATALKAN
+              </div>
+            </div>
+          )}
           {/* SIRCLO Logo */}
-          <div className="mb-5">
+          <div className="mb-5 flex items-start justify-between gap-4">
             <SircloDocumentLogo />
+            {isVoid && (
+              <div className="border-2 border-red-600 text-red-700 bg-red-50 px-3 py-1 rounded text-right">
+                <p className="text-[11px] font-extrabold tracking-wider uppercase">
+                  DOKUMEN VOID / DIBATALKAN
+                </p>
+                {data.void_reason && (
+                  <p className="text-[9.5px] font-medium text-red-700 max-w-[260px]">
+                    Alasan: {data.void_reason}
+                  </p>
+                )}
+              </div>
+            )}
           </div>
 
           {/* Centered Bold Underlined Title Block */}
@@ -520,10 +541,24 @@ export default function BeritaAcaraDocument({
         <div className="no-print flex items-center justify-between w-[794px] max-w-full mx-auto mb-1.5 px-1 text-[11px] font-semibold text-[var(--text-muted)]">
           <span>Halaman 2 — Lampiran (Halaman Terpisah)</span>
         </div>
-        <div className="ba-a4-sheet bg-white text-gray-900 w-[794px] max-w-full mx-auto px-12 py-10 shadow-sm border border-gray-200 min-h-[1080px] print:min-h-0">
+        <div className="ba-a4-sheet relative overflow-hidden bg-white text-gray-900 w-[794px] max-w-full mx-auto px-12 py-10 shadow-sm border border-gray-200 min-h-[1080px] print:min-h-0">
+          {isVoid && (
+            <div className="pointer-events-none select-none absolute inset-0 flex items-center justify-center z-20">
+              <div className="-rotate-24 border-4 border-red-600/35 text-red-600/30 font-black text-5xl tracking-[0.2em] px-8 py-3 uppercase">
+                VOID / DIBATALKAN
+              </div>
+            </div>
+          )}
           {/* SIRCLO Logo */}
-          <div className="mb-5">
+          <div className="mb-5 flex items-start justify-between gap-4">
             <SircloDocumentLogo />
+            {isVoid && (
+              <div className="border-2 border-red-600 text-red-700 bg-red-50 px-3 py-1 rounded text-right">
+                <p className="text-[11px] font-extrabold tracking-wider uppercase">
+                  DOKUMEN VOID / DIBATALKAN
+                </p>
+              </div>
+            )}
           </div>
 
           <h2 className="text-[12px] font-bold text-gray-900 mb-3">Lampiran :</h2>

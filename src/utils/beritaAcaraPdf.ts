@@ -667,6 +667,34 @@ export async function exportBeritaAcaraToPdf(
   ) as string[];
   doc.text(subjLines, marginLeft, y + 2);
 
+  if (data.status === 'VOID') {
+    const totalPages = doc.getNumberOfPages();
+    for (let p = 1; p <= totalPages; p++) {
+      doc.setPage(p);
+      doc.setDrawColor(220, 38, 38);
+      doc.setFillColor(254, 242, 242);
+      doc.setLineWidth(0.5);
+      const stampW = 66;
+      const stampH = data.void_reason && p === 1 ? 12 : 8;
+      const stampX = pageWidth - marginRight - stampW;
+      const stampY = marginTop - 2;
+      doc.roundedRect(stampX, stampY, stampW, stampH, 1.2, 1.2, 'FD');
+      doc.setFont('helvetica', 'bold');
+      doc.setFontSize(8);
+      doc.setTextColor(185, 28, 28);
+      doc.text('VOID / DIBATALKAN', stampX + stampW / 2, stampY + 5, { align: 'center' });
+      if (data.void_reason && p === 1) {
+        doc.setFont('helvetica', 'normal');
+        doc.setFontSize(6.3);
+        const reasonPreview = `Alasan: ${data.void_reason}`.slice(0, 48);
+        doc.text(reasonPreview, stampX + stampW / 2, stampY + 9.3, {
+          align: 'center',
+          maxWidth: stampW - 4,
+        });
+      }
+    }
+  }
+
   const filename = buildBaPdfFilename(data, estimatedNextSequence);
   doc.save(filename);
   return filename;

@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { apiFetch, formatDoc } from './apiInterceptor';
 import { auth, db } from './firebase';
-import { collection, query, where, orderBy, onSnapshot, updateDoc, doc, limit, setDoc, writeBatch, getDoc, serverTimestamp } from 'firebase/firestore';
+import { collection, query, where, orderBy, onSnapshot, updateDoc, doc, limit, setDoc, addDoc, writeBatch, getDoc, serverTimestamp } from 'firebase/firestore';
 import toast from 'react-hot-toast';
 import { 
   Layout, 
@@ -70,7 +70,7 @@ import {
   useSortable
 } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
-import { Task, TaskStatus, TaskPriority, Comment, Attachment, SubTask, Template, ActivityLog, TaskLink, LinkType, User as AppUser, DataListLink, DataListJadwal, DataListKlaim, BackupConfig, BeritaAcara, BeritaAcaraDropdownOption } from './types';
+import { Task, TaskStatus, TaskPriority, Comment, Attachment, SubTask, Template, ActivityLog, TaskLink, LinkType, User as AppUser, DataListLink, DataListJadwal, DataListKlaim, BackupConfig, BeritaAcara, BeritaAcaraDropdownOption, BeritaAcaraPrefillData, BeritaAcaraLinkedSourceType } from './types';
 import DataListLinkView, { DataListLinkViewRef } from './components/DataListLinkView';
 import DataListJadwalView, { DataListJadwalViewRef } from './components/DataListJadwalView';
 import DataListKlaimView, { DataListKlaimViewRef } from './components/DataListKlaimView';
@@ -87,7 +87,7 @@ import FloatingWidgetMenu from './components/FloatingWidgetMenu';
 import CommandPalette from './components/CommandPalette';
 import EmbedView from './components/EmbedView';
 import ReplyAllEmailModal from './components/ReplyAllEmailModal';
-import { hasTaskEmailMetadata } from './utils/emailReply';
+import { hasTaskEmailMetadata, buildBaSignatureEmailContent } from './utils/emailReply';
 import { handleFirestoreError, OperationType } from './utils/firestoreError';
 import Papa from 'papaparse';
 
@@ -988,9 +988,10 @@ interface SidebarItemProps {
   visible: boolean;
   onClick?: () => void;
   subItems?: { label: string; active: boolean; onClick: () => void }[];
+  badgeCount?: number;
 }
 
-function SidebarItem({ icon, label, active, collapsed, visible, onClick, subItems }: SidebarItemProps) {
+function SidebarItem({ icon, label, active, collapsed, visible, onClick, subItems, badgeCount }: SidebarItemProps) {
   const hasSubItems = subItems && subItems.length > 0;
   const isAnySubActive = subItems?.some(sub => sub.active);
   const [isOpen, setIsOpen] = useState(isAnySubActive || false);
@@ -1018,10 +1019,25 @@ function SidebarItem({ icon, label, active, collapsed, visible, onClick, subItem
             : 'text-[var(--text-sidebar-muted)] hover:bg-[var(--bg-sidebar-hover)] hover:text-[var(--text-sidebar)]'
         }`}
       >
-        <div className="flex items-center gap-3">
-          <div className="shrink-0">{icon}</div>
+        <div className="flex items-center gap-3 min-w-0">
+          <div className="shrink-0 relative">
+            {icon}
+            {collapsed && badgeCount !== undefined && badgeCount > 0 && (
+              <span className="absolute -top-1.5 -right-1.5 min-w-[16px] h-4 px-1 rounded-full bg-amber-500 text-white text-[10px] font-bold flex items-center justify-center shadow">
+                {badgeCount > 99 ? '99+' : badgeCount}
+              </span>
+            )}
+          </div>
           {!collapsed && <span className="text-sm truncate">{label}</span>}
         </div>
+        {!collapsed && badgeCount !== undefined && badgeCount > 0 && !hasSubItems && (
+          <span
+            className="ml-auto px-1.5 py-0.5 rounded-full bg-amber-500 text-white text-[10px] font-bold leading-none shrink-0"
+            title={`${badgeCount} Berita Acara menunggu tanda tangan Anda`}
+          >
+            {badgeCount > 99 ? '99+' : badgeCount}
+          </span>
+        )}
         {!collapsed && hasSubItems && (
           <ChevronDown className={`w-4 h-4 shrink-0 transition-transform ${isOpen ? 'rotate-180' : ''}`} />
         )}
@@ -1141,6 +1157,7 @@ export default function App() {
   const [dataBeritaAcara, setDataBeritaAcara] = useState<BeritaAcara[]>([]);
   const [myDigitalSignature, setMyDigitalSignature] = useState<string | null>(null);
   const [pendingOpenBaId, setPendingOpenBaId] = useState<string | null>(null);
+  const [pendingBaPrefill, setPendingBaPrefill] = useState<BeritaAcaraPrefillData | null>(null);
   const [dataWarehouse, setDataWarehouse] = useState<any[]>([]);
   const [isWarehouseDataLoaded, setIsWarehouseDataLoaded] = useState(false);
   const [metadataOptions, setMetadataOptions] = useState({
@@ -1175,6 +1192,24 @@ export default function App() {
   const [selectedLinkType, setSelectedLinkType] = useState<LinkType>('relates_to');
   const [selectedAssignees, setSelectedAssignees] = useState<string[]>([]);
   const [currentView, setCurrentView] = useState<string>('tasks');
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    const reqView = params.get('view');
+    const reqBaId = params.get('ba_id');
+    if (reqView === 'berita-acara' || reqBaId) {
+      setCurrentView('berita-acara');
+      if (reqBaId) {
+        setPendingOpenBaId(reqBaId);
+      }
+      params.delete('view');
+      params.delete('ba_id');
+      const remaining = params.toString();
+      const nextUrl = `${window.location.pathname}${remaining ? `?${remaining}` : ''}${window.location.hash}`;
+      window.history.replaceState({}, '', nextUrl);
+    }
+  }, []);
   const [isCommandPaletteOpen, setIsCommandPaletteOpen] = useState(false);
   const [isAccessDenied, setIsAccessDenied] = useState(false);
   const [viewMode, setViewMode] = useState<'board' | 'list' | 'gantt'>('board');
@@ -1454,6 +1489,7 @@ export default function App() {
   const dataListKlaimRef = React.useRef<DataListKlaimViewRef>(null);
   const beritaAcaraRef = React.useRef<BeritaAcaraViewRef>(null);
   const processedJadwalRef = React.useRef<Set<string>>(new Set());
+  const processedBaReminderRef = React.useRef<Set<string>>(new Set());
 
   const sensors = useSensors(
     useSensor(PointerSensor, {
@@ -2025,6 +2061,335 @@ export default function App() {
     
     checkUpcomingJadwal();
   }, [dataJadwal, currentUserRole, users]);
+
+  // Automatic H+2 signature reminder for pending FINAL Berita Acara documents
+  useEffect(() => {
+    if (!currentUser || users.length === 0 || dataBeritaAcara.length === 0) return;
+
+    const REMINDER_INTERVAL_MS = 48 * 3600 * 1000;
+    const checkPendingBaReminders = async () => {
+      const nowMs = Date.now();
+      const candidates = dataBeritaAcara.filter((ba) => {
+        if (ba.status !== 'FINAL') return false;
+        if (ba.authorId !== currentUser.uid && currentUserRole !== 'admin') return false;
+        if (processedBaReminderRef.current.has(ba.id)) return false;
+
+        const pendingSigners = (ba.signers || []).filter(
+          (s) => s.user_email && s.user_email.trim().length > 0 && !s.signed_at
+        );
+        if (pendingSigners.length === 0) return false;
+
+        const refMs = parseNotificationTime(ba.updated_at || ba.created_at);
+        if (!refMs) return false;
+        return nowMs - refMs >= REMINDER_INTERVAL_MS;
+      });
+
+      if (candidates.length === 0) return;
+      candidates.forEach((ba) => processedBaReminderRef.current.add(ba.id));
+
+      for (const ba of candidates) {
+        try {
+          const remRef = doc(db, 'metadata', `ba_reminder_${ba.id}`);
+          const remSnap = await getDoc(remRef);
+          let prevCount = 0;
+          if (remSnap.exists()) {
+            const remData = remSnap.data();
+            prevCount = Number(remData.reminder_count || 0);
+            const lastRemMs = parseNotificationTime(remData.last_reminder_at);
+            if (lastRemMs && nowMs - lastRemMs < REMINDER_INTERVAL_MS) {
+              continue;
+            }
+          }
+
+          await setDoc(
+            remRef,
+            {
+              last_reminder_at: serverTimestamp(),
+              ba_number: ba.ba_number,
+              reminder_count: prevCount + 1,
+            },
+            { merge: true }
+          );
+
+          const pendingSigners = (ba.signers || []).filter(
+            (s) => s.user_email && s.user_email.trim().length > 0 && !s.signed_at
+          );
+          const batch = writeBatch(db);
+          let batchCount = 0;
+          const appDirectUrl =
+            typeof window !== 'undefined' && window.location.origin
+              ? `${window.location.origin}${window.location.pathname}?view=berita-acara&ba_id=${ba.id}`
+              : undefined;
+
+          const notifiedEmails = new Set<string>();
+          for (const signer of pendingSigners) {
+            const emailLower = signer.user_email!.trim().toLowerCase();
+            if (notifiedEmails.has(emailLower)) continue;
+            notifiedEmails.add(emailLower);
+
+            const targetUser = users.find(
+              (u) => (u.email || '').trim().toLowerCase() === emailLower
+            );
+            const recipientName =
+              targetUser?.name || signer.user_name || signer.name || emailLower;
+            const safeEmailKey = emailLower.replace(/[^a-z0-9]/g, '_');
+            const notifId = `ba_h2_${ba.id}_${prevCount + 1}_${safeEmailKey}`;
+            batch.set(
+              doc(db, 'notifications', notifId),
+              {
+                recipient: recipientName,
+                title: `Pengingat H+2 TTD: ${ba.ba_number}`,
+                message: `Berita Acara ${ba.ba_number} (${ba.subject_name}) masih menunggu tanda tangan Anda sebagai "${signer.role_label || 'Mengetahui'}".`,
+                type: 'BA_SIGNATURE_REMINDER',
+                ba_id: ba.id,
+                ba_number: ba.ba_number,
+                read: false,
+                created_at: serverTimestamp(),
+              },
+              { merge: true }
+            );
+            batchCount++;
+
+            try {
+              const emailContent = buildBaSignatureEmailContent({
+                baNumber: ba.ba_number,
+                processName: ba.process_name,
+                subjectName: ba.subject_name,
+                externalPartyName: ba.external_party_name,
+                periodLabel: ba.period_label,
+                baDate: ba.ba_date,
+                recipientName,
+                roleLabel: signer.role_label || 'Mengetahui',
+                creatorName: ba.created_by || currentUserName,
+                isReminder: true,
+                appDirectUrl,
+              });
+              await apiFetch('/api/gas-proxy', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  action: 'sendEmail',
+                  to: signer.user_email!.trim(),
+                  subject: emailContent.subject,
+                  body: emailContent.plainBody,
+                  htmlBody: emailContent.htmlBody,
+                }),
+              });
+            } catch (emailErr) {
+              console.warn('H+2 BA reminder email error:', emailErr);
+            }
+          }
+
+          if (batchCount > 0) {
+            await batch.commit();
+            await addDoc(collection(db, 'activity_log'), {
+              task_id: ba.id,
+              user: 'System Auto-Reminder',
+              action: 'Sent H+2 BA Reminder',
+              details: `Pengingat otomatis H+2 dikirim ke ${batchCount} penandatangan tertunda untuk ${ba.ba_number}.`,
+              created_at: serverTimestamp(),
+            });
+          }
+        } catch (err) {
+          console.error('Failed H+2 BA reminder processing for', ba.id, err);
+        }
+      }
+    };
+
+    checkPendingBaReminders();
+  }, [dataBeritaAcara, currentUser, currentUserRole, users, currentUserName]);
+
+  const myEmailLowerForBa = (currentUser?.email || '').trim().toLowerCase();
+  const pendingBaSignCount = React.useMemo(() => {
+    if (!myEmailLowerForBa) return 0;
+    return dataBeritaAcara.filter((ba) => {
+      if (ba.status === 'VOID' || ba.status === 'DRAFT') return false;
+      return (ba.signers || []).some(
+        (s) => s.user_email?.trim().toLowerCase() === myEmailLowerForBa && !s.signed_at
+      );
+    }).length;
+  }, [dataBeritaAcara, myEmailLowerForBa]);
+
+  const handleCreateBaFromTask = (task: Task) => {
+    const today = getJakartaToday();
+    const cleanDesc = stripHtml(task.description || '').replace(/\s+/g, ' ').trim();
+    const snippet = cleanDesc.length > 350 ? `${cleanDesc.slice(0, 350)}...` : cleanDesc;
+    const prefill: BeritaAcaraPrefillData = {
+      key: `task-${task.id}-${Date.now()}`,
+      process_name: 'Rekonsiliasi & Investigasi',
+      subject_name: task.category || 'Selisih / Investigasi Operasional',
+      external_party_type: task.brand ? 'Brand' : 'WH',
+      external_party_name: task.brand || task.division || '',
+      ba_date: today,
+      reconciliation_start_date: task.request_date || today,
+      reconciliation_end_date: task.due_date || task.request_date || today,
+      intro_purpose_text: `Berita Acara ini dibuat berdasarkan Task ${task.display_id || ''} ("${task.title}")${snippet ? `. Ringkasan: ${snippet}` : '.'}`,
+      email_subject: task.email_subject || `[${task.display_id || 'TASK'}] Berita Acara - ${task.title}`,
+      linked_source_type: 'task',
+      linked_source_id: String(task.id),
+      linked_source_display_id: task.display_id || String(task.id),
+      linked_source_label: task.title,
+    };
+    setIsModalOpen(false);
+    setEditingTask(null);
+    setPendingBaPrefill(prefill);
+    setCurrentView('berita-acara');
+  };
+
+  const handleCreateBaFromJadwal = (jadwal: DataListJadwal) => {
+    const today = getJakartaToday();
+    const typeLower = (jadwal.type || '').toLowerCase();
+    const catLower = (jadwal.category || '').toLowerCase();
+    const processName =
+      typeLower.includes('so') || catLower.includes('stock') || catLower.includes('so')
+        ? 'Stock Take / SO'
+        : 'Inbound & Receiving';
+    const prefill: BeritaAcaraPrefillData = {
+      key: `jadwal-${jadwal.id}-${Date.now()}`,
+      process_name: processName,
+      subject_name: jadwal.category || jadwal.type || 'Monthly Stock Take',
+      external_party_type: 'WH',
+      external_party_name: jadwal.wh_name || jadwal.wh_partner || '',
+      external_party_code: (jadwal.wh_code || '').trim().toUpperCase() || undefined,
+      ba_date: jadwal.date || today,
+      reconciliation_start_date: jadwal.date || today,
+      reconciliation_end_date: jadwal.date || today,
+      intro_purpose_text: `Berita Acara ini dibuat berdasarkan jadwal ${jadwal.display_id || ''} (${jadwal.type || '-'} / ${jadwal.category || '-'}) di warehouse ${jadwal.wh_name || jadwal.wh_code || '-'} pada tanggal ${jadwal.date || '-'}.${jadwal.remark ? ` Catatan: ${jadwal.remark}` : ''}`,
+      email_subject: jadwal.subject_email || jadwal.subject_email_btb_brand || undefined,
+      linked_source_type: 'jadwal',
+      linked_source_id: jadwal.id,
+      linked_source_display_id: jadwal.display_id || jadwal.id,
+      linked_source_label: `${jadwal.type || 'Jadwal'} - ${jadwal.wh_name || jadwal.wh_code || ''}`,
+    };
+    setPendingBaPrefill(prefill);
+    setCurrentView('berita-acara');
+  };
+
+  const handleCreateBaFromKlaim = (klaim: DataListKlaim) => {
+    const today = getJakartaToday();
+    const fmtIdr = (n?: number) => `Rp ${new Intl.NumberFormat('id-ID').format(Number(n) || 0)}`;
+    const prefill: BeritaAcaraPrefillData = {
+      key: `klaim-${klaim.id}-${Date.now()}`,
+      process_name: 'Claim & Settlement',
+      subject_name: klaim.claim_type || 'Klaim Selisih Inventory',
+      external_party_type: 'Partner',
+      external_party_name: klaim.whp_name || klaim.partner || '',
+      ba_date: today,
+      reconciliation_start_date: klaim.invoice_date || today,
+      reconciliation_end_date: today,
+      intro_purpose_text: `Berita Acara ini disusun sebagai dasar penyelesaian klaim ${klaim.display_id || ''} (${klaim.claim_type || '-'}) dengan mitra ${klaim.whp_name || klaim.partner || '-'}.${klaim.description ? ` Keterangan: ${klaim.description}` : ''}`,
+      email_subject: klaim.subject_email || undefined,
+      summary_tables: [
+        {
+          id: `tbl-klaim-${Date.now()}`,
+          title: `Ringkasan Nilai Klaim ${klaim.display_id || ''}`.trim(),
+          headers: ['ID Klaim', 'Jenis Klaim', 'No. Invoice', 'Nilai Klaim', 'Tax', 'Total Tagihan', 'Status'],
+          rows: [
+            [
+              klaim.display_id || '-',
+              klaim.claim_type || '-',
+              klaim.invoice_no || '-',
+              fmtIdr(klaim.claim_value),
+              fmtIdr(klaim.tax),
+              fmtIdr(klaim.due),
+              klaim.status || '-',
+            ],
+          ],
+          highlight_total_row: false,
+        },
+      ],
+      linked_source_type: 'klaim',
+      linked_source_id: klaim.id,
+      linked_source_display_id: klaim.display_id || klaim.id,
+      linked_source_label: `${klaim.claim_type || 'Klaim'} - ${klaim.whp_name || klaim.partner || ''}`,
+      linked_klaim_id: klaim.id,
+      linked_klaim_display_id: klaim.display_id || klaim.id,
+    };
+    setPendingBaPrefill(prefill);
+    setCurrentView('berita-acara');
+  };
+
+  const handleNavigateToLinkedSource = async (
+    sourceType: BeritaAcaraLinkedSourceType,
+    sourceId: string
+  ) => {
+    if (!sourceId) return;
+    if (sourceType === 'task') {
+      let target = tasks.find((t) => String(t.id) === String(sourceId));
+      if (!target) {
+        try {
+          const snap = await getDoc(doc(db, 'tasks', sourceId));
+          if (snap.exists()) target = formatDoc(snap) as Task;
+        } catch (err) {
+          console.error('Failed to fetch linked task', err);
+        }
+      }
+      if (target) {
+        setCurrentView('tasks');
+        openModal(target);
+      } else {
+        toast.error('Data Task terkait tidak ditemukan.');
+      }
+    } else if (sourceType === 'jadwal') {
+      let target = dataJadwal.find((j) => j.id === sourceId);
+      if (!target) {
+        try {
+          const snap = await getDoc(doc(db, 'data_list_jadwal', sourceId));
+          if (snap.exists()) target = { id: snap.id, ...snap.data() } as DataListJadwal;
+        } catch (err) {
+          console.error('Failed to fetch linked jadwal', err);
+        }
+      }
+      if (target) {
+        setCurrentView('data-list-jadwal');
+        if (dataListJadwalRef.current) {
+          dataListJadwalRef.current.openEditModal(target);
+        } else {
+          let attempts = 0;
+          const timer = setInterval(() => {
+            attempts++;
+            if (dataListJadwalRef.current) {
+              dataListJadwalRef.current.openEditModal(target!);
+              clearInterval(timer);
+            } else if (attempts >= 25) {
+              clearInterval(timer);
+            }
+          }, 60);
+        }
+      } else {
+        toast.error('Data Jadwal terkait tidak ditemukan.');
+      }
+    } else if (sourceType === 'klaim') {
+      let target = dataKlaim.find((k) => k.id === sourceId);
+      if (!target) {
+        try {
+          const snap = await getDoc(doc(db, 'data_list_klaim', sourceId));
+          if (snap.exists()) target = { id: snap.id, ...snap.data() } as DataListKlaim;
+        } catch (err) {
+          console.error('Failed to fetch linked klaim', err);
+        }
+      }
+      if (target) {
+        setCurrentView('data-list-klaim');
+        if (dataListKlaimRef.current) {
+          dataListKlaimRef.current.openEditModal(target);
+        } else {
+          let attempts = 0;
+          const timer = setInterval(() => {
+            attempts++;
+            if (dataListKlaimRef.current) {
+              dataListKlaimRef.current.openEditModal(target!);
+              clearInterval(timer);
+            } else if (attempts >= 25) {
+              clearInterval(timer);
+            }
+          }, 60);
+        }
+      } else {
+        toast.error('Data Klaim terkait tidak ditemukan.');
+      }
+    }
+  };
 
   const markNotificationAsRead = async (id: string) => {
     try {
@@ -3070,6 +3435,7 @@ export default function App() {
               collapsed={isSidebarCollapsed} 
               visible={isSidebarVisible}
               onClick={() => setCurrentView('berita-acara')}
+              badgeCount={pendingBaSignCount}
             />
             {currentUserRole === 'admin' && (
               <SidebarItem 
@@ -3750,6 +4116,7 @@ export default function App() {
             ref={beritaAcaraRef}
             baList={dataBeritaAcara}
             users={users}
+            dataKlaim={dataKlaim}
             baProcessOptions={metadataOptions.ba_processes}
             baSubjectOptions={metadataOptions.ba_subjects}
             baExternalPartyOptions={metadataOptions.ba_external_parties}
@@ -3760,6 +4127,9 @@ export default function App() {
             myDigitalSignature={myDigitalSignature}
             openBaIdRequest={pendingOpenBaId}
             onClearOpenBaIdRequest={() => setPendingOpenBaId(null)}
+            prefillRequest={pendingBaPrefill}
+            onClearPrefillRequest={() => setPendingBaPrefill(null)}
+            onNavigateToLinkedSource={handleNavigateToLinkedSource}
             searchQuery={searchQuery}
             onClearSearch={() => setSearchQuery('')}
           />
@@ -3791,6 +4161,7 @@ export default function App() {
             searchQuery={searchQuery}
             onClearSearch={() => setSearchQuery('')}
             metadataOptions={metadataOptions}
+            onCreateBa={handleCreateBaFromJadwal}
           />
         ) : currentView === 'data-list-klaim' ? (
           <DataListKlaimView
@@ -3799,6 +4170,7 @@ export default function App() {
             searchQuery={searchQuery}
             onClearSearch={() => setSearchQuery('')}
             metadataOptions={metadataOptions}
+            onCreateBa={handleCreateBaFromKlaim}
           />
         ) : currentView === 'data-list-warehouse' ? (
           <DataListWarehouseView
@@ -4920,24 +5292,40 @@ export default function App() {
                 )}
               </form>
 
-              <div className="px-6 py-4 border-t border-[var(--border-color)] flex justify-end gap-3 bg-[var(--bg-secondary)] transition-colors duration-200">
-                <button 
-                  type="button"
-                  onClick={closeModal}
-                  disabled={isSavingTask}
-                  className="px-4 py-2 text-sm font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-primary)] rounded transition-colors disabled:opacity-50"
-                >
-                  Cancel
-                </button>
-                <button 
-                  type="submit"
-                  form="task-form"
-                  disabled={isSavingTask}
-                  className="px-4 py-2 btn-primary text-sm font-medium rounded transition-colors disabled:opacity-50 flex items-center gap-2"
-                >
-                  {isSavingTask && <Loader2 className="w-4 h-4 animate-spin" />}
-                  {editingTask ? 'Save changes' : 'Create issue'}
-                </button>
+              <div className="px-6 py-4 border-t border-[var(--border-color)] flex items-center justify-between gap-3 bg-[var(--bg-secondary)] transition-colors duration-200">
+                <div>
+                  {editingTask && (
+                    <button
+                      type="button"
+                      onClick={() => handleCreateBaFromTask({ ...editingTask, ...formData })}
+                      disabled={isSavingTask}
+                      className="px-3.5 py-2 border border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 rounded hover:bg-emerald-500/20 transition-colors text-sm font-semibold flex items-center gap-1.5 disabled:opacity-50"
+                      title="Buat Berita Acara dari data Task ini"
+                    >
+                      <FileText className="w-4 h-4" />
+                      Buat BA
+                    </button>
+                  )}
+                </div>
+                <div className="flex items-center gap-3">
+                  <button 
+                    type="button"
+                    onClick={closeModal}
+                    disabled={isSavingTask}
+                    className="px-4 py-2 text-sm font-medium text-[var(--text-secondary)] hover:bg-[var(--bg-primary)] rounded transition-colors disabled:opacity-50"
+                  >
+                    Cancel
+                  </button>
+                  <button 
+                    type="submit"
+                    form="task-form"
+                    disabled={isSavingTask}
+                    className="px-4 py-2 btn-primary text-sm font-medium rounded transition-colors disabled:opacity-50 flex items-center gap-2"
+                  >
+                    {isSavingTask && <Loader2 className="w-4 h-4 animate-spin" />}
+                    {editingTask ? 'Save changes' : 'Create issue'}
+                  </button>
+                </div>
               </div>
 
               {/* Save as Template Popover */}

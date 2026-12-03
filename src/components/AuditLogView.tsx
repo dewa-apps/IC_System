@@ -42,14 +42,14 @@ export default function AuditLogView({ logs, tasks, dataKlaim = [], dataJadwal =
         icon: <PlusCircle className="w-4 h-4 text-green-600 dark:text-green-500" />
       };
     }
-    if (normalized.includes('delete') || normalized.includes('remove') || normalized.includes('clear')) {
+    if (normalized.includes('delete') || normalized.includes('remove') || normalized.includes('clear') || normalized.includes('void')) {
       return {
         bg: 'bg-red-50/40 dark:bg-red-900/10',
         badge: 'bg-red-100 text-red-700 border-red-200 dark:bg-red-900/30 dark:text-red-400 dark:border-red-800/50',
         icon: <Trash2 className="w-4 h-4 text-red-600 dark:text-red-500" />
       };
     }
-    if (normalized.includes('update') || normalized.includes('edit') || normalized.includes('move') || normalized.includes('change') || normalized.includes('rename') || (normalized.includes('link') && !normalized.includes('create'))) {
+    if (normalized.includes('update') || normalized.includes('edit') || normalized.includes('move') || normalized.includes('change') || normalized.includes('rename') || normalized.includes('revision') || (normalized.includes('link') && !normalized.includes('create'))) {
       return {
         bg: 'bg-blue-50/40 dark:bg-blue-900/10',
         badge: 'bg-blue-100 text-blue-700 border-blue-200 dark:bg-blue-900/30 dark:text-blue-400 dark:border-blue-800/50',

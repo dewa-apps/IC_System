@@ -228,9 +228,22 @@ service cloud.firestore {
              data.period_year is number &&
              data.period_year >= 2020 &&
              data.period_year <= 2100 &&
-             data.status in ['DRAFT', 'FINAL'] &&
+             data.status in ['DRAFT', 'FINAL', 'REVISION_REQUESTED', 'VOID'] &&
              validStringLength('authorId', 1, 128) &&
              (!('email_subject' in data) || (data.email_subject is string && data.email_subject.size() <= 250)) &&
+             (!('revision_note' in data) || (data.revision_note is string && data.revision_note.size() <= 1000)) &&
+             (!('revision_requested_by' in data) || (data.revision_requested_by is string && data.revision_requested_by.size() <= 150)) &&
+             (!('revision_requested_by_email' in data) || (data.revision_requested_by_email is string && data.revision_requested_by_email.size() <= 200)) &&
+             (!('revision_requested_at' in data) || (data.revision_requested_at is string && data.revision_requested_at.size() <= 60)) &&
+             (!('void_reason' in data) || (data.void_reason is string && data.void_reason.size() <= 500)) &&
+             (!('voided_at' in data) || (data.voided_at is string && data.voided_at.size() <= 60)) &&
+             (!('voided_by' in data) || (data.voided_by is string && data.voided_by.size() <= 150)) &&
+             (!('linked_source_type' in data) || data.linked_source_type in ['task', 'jadwal', 'klaim']) &&
+             (!('linked_source_id' in data) || (data.linked_source_id is string && data.linked_source_id.size() <= 128)) &&
+             (!('linked_source_display_id' in data) || (data.linked_source_display_id is string && data.linked_source_display_id.size() <= 120)) &&
+             (!('linked_source_label' in data) || (data.linked_source_label is string && data.linked_source_label.size() <= 250)) &&
+             (!('linked_klaim_id' in data) || (data.linked_klaim_id is string && data.linked_klaim_id.size() <= 128)) &&
+             (!('linked_klaim_display_id' in data) || (data.linked_klaim_display_id is string && data.linked_klaim_display_id.size() <= 120)) &&
              (!('signers' in data) || (data.signers is list && data.signers.size() <= 30)) &&
              (!('summary_tables' in data) || (data.summary_tables is list && data.summary_tables.size() <= 20)) &&
              (!('attachment_tables' in data) || (data.attachment_tables is list && data.attachment_tables.size() <= 20)) &&
@@ -250,11 +263,27 @@ service cloud.firestore {
                        (
                          (
                            resource.data.authorId == request.auth.uid &&
+                           resource.data.status != 'VOID' &&
                            request.resource.data.authorId == resource.data.authorId &&
                            request.resource.data.created_at == resource.data.created_at
                          ) ||
                          (
+                           resource.data.status != 'VOID' &&
                            request.resource.data.diff(resource.data).affectedKeys().hasOnly(['signers', 'updated_at']) &&
+                           request.resource.data.authorId == resource.data.authorId &&
+                           request.resource.data.created_at == resource.data.created_at
+                         ) ||
+                         (
+                           resource.data.status == 'FINAL' &&
+                           request.resource.data.status == 'REVISION_REQUESTED' &&
+                           request.resource.data.diff(resource.data).affectedKeys().hasOnly([
+                             'status',
+                             'revision_note',
+                             'revision_requested_by',
+                             'revision_requested_by_email',
+                             'revision_requested_at',
+                             'updated_at'
+                           ]) &&
                            request.resource.data.authorId == resource.data.authorId &&
                            request.resource.data.created_at == resource.data.created_at
                          )

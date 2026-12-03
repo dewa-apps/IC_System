@@ -31,11 +31,15 @@ function doPost(e) {
     
     // Jika request adalah untuk mengirim email
     if (data.action === 'sendEmail') {
-      MailApp.sendEmail({
+      var sendEmailOptions = {
         to: data.to,
         subject: data.subject,
         body: data.body
-      });
+      };
+      if (data.htmlBody) {
+        sendEmailOptions.htmlBody = data.htmlBody;
+      }
+      MailApp.sendEmail(sendEmailOptions);
       return ContentService.createTextOutput(JSON.stringify({ 
         status: 'success', 
         message: 'Email sent' 

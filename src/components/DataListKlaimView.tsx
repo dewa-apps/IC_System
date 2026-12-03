@@ -9,6 +9,7 @@ import { StatusDropdown, getStatusBadgeClass } from './StatusDropdown';
 
 export interface DataListKlaimViewRef {
   openAddModal: () => void;
+  openEditModal: (item: DataListKlaim) => void;
 }
 
 const STATUS_OPTIONS = [
@@ -30,6 +31,7 @@ interface DataListKlaimViewProps {
     partner_klaim: string[];
     subsidiary: string[];
   };
+  onCreateBa?: (klaim: DataListKlaim) => void;
 }
 
 const getPageNumbers = (current: number, total: number) => {
@@ -65,7 +67,7 @@ const formatDateSafely = (dateVal: any, isTime: boolean = false) => {
   }
 };
 
-const DataListKlaimView = forwardRef<DataListKlaimViewRef, DataListKlaimViewProps>(({ dataKlaim, searchQuery, onClearSearch, metadataOptions }, ref) => {
+const DataListKlaimView = forwardRef<DataListKlaimViewRef, DataListKlaimViewProps>(({ dataKlaim, searchQuery, onClearSearch, metadataOptions, onCreateBa }, ref) => {
   // Filters
   const [selectedTypes, setSelectedTypes] = useState<string[]>([]);
   const [selectedStatus, setSelectedStatus] = useState<string[]>([]);
@@ -441,6 +443,9 @@ const DataListKlaimView = forwardRef<DataListKlaimViewRef, DataListKlaimViewProp
         note: ''
       });
       setIsModalOpen(true);
+    },
+    openEditModal: (item: DataListKlaim) => {
+      openEditModal(item);
     }
   }));
 
@@ -1692,22 +1697,52 @@ const DataListKlaimView = forwardRef<DataListKlaimViewRef, DataListKlaimViewProp
               )}
             </div>
 
-            <div className="flex-none p-6 border-t border-[var(--border-color)] flex justify-end gap-3 bg-[var(--bg-secondary)] rounded-b-xl">
-              <button 
-                onClick={() => setIsModalOpen(false)} 
-                className="btn-secondary px-4 py-2"
-                disabled={isSaving}
-              >
-                Cancel
-              </button>
-              <button 
-                onClick={handleSave} 
-                disabled={isSaving || !formData.claim_type || !formData.whp_name || !formData.partner || !formData.subsidiary}
-                className="btn-primary px-6 py-2 rounded flex items-center gap-2 disabled:opacity-50"
-              >
-                {isSaving ? <Loader2 className="w-4 h-4 animate-spin" /> : <Plus className="w-4 h-4" />}
-                {isSaving ? 'Saving...' : 'Save Klaim'}
-              </button>
+            <div className="flex-none p-6 border-t border-[var(--border-color)] flex items-center justify-between gap-3 bg-[var(--bg-secondary)] rounded-b-xl">
+              <div>
+                {editingItem && onCreateBa && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const claimVal = Number(formData.claim_value) || 0;
+                      const taxVal = Number(formData.tax) || 0;
+                      const dueVal = claimVal + taxVal;
+                      const successVal = Number(formData.success_claim) || 0;
+                      const pctVal = dueVal > 0 ? Math.round((successVal / dueVal) * 10000) / 100 : (editingItem.percent_success || 0);
+                      const target: DataListKlaim = {
+                        ...editingItem,
+                        ...formData,
+                        due: dueVal,
+                        percent_success: pctVal
+                      };
+                      setIsModalOpen(false);
+                      onCreateBa(target);
+                    }}
+                    disabled={isSaving}
+                    className="px-3.5 py-2 border border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 rounded hover:bg-emerald-500/20 transition-colors text-sm font-semibold flex items-center gap-1.5 disabled:opacity-50"
+                    title="Buat Berita Acara dari data Klaim ini"
+                  >
+                    <FileText className="w-4 h-4" />
+                    Buat BA
+                  </button>
+                )}
+              </div>
+              <div className="flex items-center gap-3">
+                <button 
+                  onClick={() => setIsModalOpen(false)} 
+                  className="btn-secondary px-4 py-2"
+                  disabled={isSaving}
+                >
+                  Cancel
+                </button>
+                <button 
+                  onClick={handleSave} 
+                  disabled={isSaving || !formData.claim_type || !formData.whp_name || !formData.partner || !formData.subsidiary}
+                  className="btn-primary px-6 py-2 rounded flex items-center gap-2 disabled:opacity-50"
+                >
+                  {isSaving ? <Loader2 className="w-4 h-4 animate-spin" /> : <Plus className="w-4 h-4" />}
+                  {isSaving ? 'Saving...' : 'Save Klaim'}
+                </button>
+              </div>
             </div>
           </div>
         </div>

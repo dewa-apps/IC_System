@@ -1,11 +1,16 @@
 import React, { useState, useEffect, useMemo, useRef, forwardRef, useImperativeHandle, useCallback } from 'react';
 import {
+  ActivityLog,
   BeritaAcara,
   BeritaAcaraDropdownOption,
   BeritaAcaraImageItem,
+  BeritaAcaraLinkedSourceType,
   BeritaAcaraPartyGroup,
+  BeritaAcaraPrefillData,
+  BeritaAcaraPreset,
   BeritaAcaraSigner,
   BeritaAcaraTableBlock,
+  DataListKlaim,
   User as AppUser,
 } from '../types';
 import {
@@ -34,24 +39,39 @@ import { db, auth } from '../firebase';
 import {
   collection,
   deleteDoc,
+  deleteField,
   doc,
   getDoc,
+  onSnapshot,
+  query,
   runTransaction,
   serverTimestamp,
   setDoc,
   updateDoc,
   addDoc,
+  where,
   writeBatch,
 } from 'firebase/firestore';
 import { handleFirestoreError, OperationType } from '../utils/firestoreError';
 import { BeritaAcaraPdfInput, exportBeritaAcaraToPdf } from '../utils/beritaAcaraPdf';
+import { apiFetch } from '../apiInterceptor';
+import {
+  buildBaCompletedEmailContent,
+  buildBaRevisionRequestEmailContent,
+  buildBaSignatureEmailContent,
+  buildBaVoidEmailContent,
+  DASHBOARD_LINK_URL,
+} from '../utils/emailReply';
 import toast from 'react-hot-toast';
 import {
   AlertTriangle,
   ArrowDown,
   ArrowLeft,
   ArrowUp,
+  Ban,
   Bell,
+  Bookmark,
+  BookmarkPlus,
   Calendar,
   CheckCircle2,
   ChevronDown,
@@ -62,15 +82,19 @@ import {
   Copy,
   Download,
   Edit2,
+  ExternalLink,
   Eye,
   FileDown,
   FileSpreadsheet,
   FileText,
   Filter,
+  History,
   Image as ImageIcon,
+  Link2,
   List as ListIcon,
   Loader2,
   Mail,
+  MessageSquareWarning,
   PenTool,
   Plus,
   Printer,
@@ -94,6 +118,7 @@ export interface BeritaAcaraViewRef {
 interface BeritaAcaraViewProps {
   baList: BeritaAcara[];
   users?: AppUser[];
+  dataKlaim?: DataListKlaim[];
   baProcessOptions?: string[];
   baSubjectOptions?: BeritaAcaraDropdownOption[];
   baExternalPartyOptions?: BeritaAcaraDropdownOption[];
@@ -104,6 +129,9 @@ interface BeritaAcaraViewProps {
   myDigitalSignature?: string | null;
   openBaIdRequest?: string | null;
   onClearOpenBaIdRequest?: () => void;
+  prefillRequest?: BeritaAcaraPrefillData | null;
+  onClearPrefillRequest?: () => void;
+  onNavigateToLinkedSource?: (sourceType: BeritaAcaraLinkedSourceType, sourceId: string) => void;
   searchQuery?: string;
   onClearSearch?: () => void;
 }
@@ -202,6 +230,7 @@ function createEmptyDraft(): EditorFormState {
 const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
   baList,
   users = [],
+  dataKlaim = [],
   baProcessOptions = [],
   baSubjectOptions = [],
   baExternalPartyOptions = [],
@@ -212,6 +241,9 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
   myDigitalSignature = null,
   openBaIdRequest = null,
   onClearOpenBaIdRequest,
+  prefillRequest = null,
+  onClearPrefillRequest,
+  onNavigateToLinkedSource,
   searchQuery = '',
   onClearSearch,
 }, ref) => {
@@ -296,11 +328,30 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
     targetStatus: 'DRAFT' | 'FINAL';
     signedSigners: BeritaAcaraSigner[];
   } | null>(null);
+  const [sendEmailOnSave, setSendEmailOnSave] = useState(true);
 
   // Print / PDF export state
   const [printingFromList, setPrintingFromList] = useState<BeritaAcara | null>(null);
   const [isExportingPdf, setIsExportingPdf] = useState(false);
   const [exportingRowId, setExportingRowId] = useState<string | null>(null);
+
+  // Presets, Revision Request, Void, & Activity Log state
+  const [baPresets, setBaPresets] = useState<BeritaAcaraPreset[]>([]);
+  const [selectedPresetId, setSelectedPresetId] = useState<string>('');
+  const [savePresetModalOpen, setSavePresetModalOpen] = useState(false);
+  const [presetNameInput, setPresetNameInput] = useState('');
+  const [isSavingPreset, setIsSavingPreset] = useState(false);
+
+  const [revisionModalOpen, setRevisionModalOpen] = useState(false);
+  const [revisionNoteInput, setRevisionNoteInput] = useState('');
+  const [isSubmittingRevision, setIsSubmittingRevision] = useState(false);
+
+  const [voidModalOpen, setVoidModalOpen] = useState(false);
+  const [voidReasonInput, setVoidReasonInput] = useState('');
+  const [isVoidingBa, setIsVoidingBa] = useState(false);
+
+  const [baActivities, setBaActivities] = useState<ActivityLog[]>([]);
+  const [loadingActivities, setLoadingActivities] = useState(false);
 
   // Delete confirmation modal
   const [deleteTarget, setDeleteTarget] = useState<BeritaAcara | null>(null);
@@ -312,6 +363,7 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
   const normalizedMyEmail = (currentUserEmail || '').trim().toLowerCase();
   const effectiveUid = auth.currentUser?.uid || currentUserUid;
   const isDraftCreator = !draft.id || Boolean(effectiveUid && draft.authorId === effectiveUid);
+  const isDraftVoid = draft.status === 'VOID';
 
   const sortedUsers = useMemo(
     () =>
@@ -321,28 +373,31 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
     [users]
   );
 
-  // Pending BAs requiring current user's signature
+  // Pending BAs requiring current user's signature (exclude VOID and DRAFT)
   const pendingForMeList = useMemo(() => {
     if (!normalizedMyEmail) return [];
-    return baList.filter((item) =>
-      (item.signers || []).some(
-        (s) =>
-          s.user_email &&
-          s.user_email.trim().toLowerCase() === normalizedMyEmail &&
-          !s.signed_at
-      )
+    return baList.filter(
+      (item) =>
+        item.status !== 'VOID' &&
+        item.status !== 'DRAFT' &&
+        (item.signers || []).some(
+          (s) =>
+            s.user_email &&
+            s.user_email.trim().toLowerCase() === normalizedMyEmail &&
+            !s.signed_at
+        )
     );
   }, [baList, normalizedMyEmail]);
 
   const myPendingSignersOnDraft = useMemo(() => {
-    if (!normalizedMyEmail) return [];
+    if (!normalizedMyEmail || isDraftVoid) return [];
     return (draft.signers || []).filter(
       (s) =>
         s.user_email &&
         s.user_email.trim().toLowerCase() === normalizedMyEmail &&
         !s.signed_at
     );
-  }, [draft.signers, normalizedMyEmail]);
+  }, [draft.signers, normalizedMyEmail, isDraftVoid]);
 
   const mySignedSignersOnDraft = useMemo(() => {
     if (!normalizedMyEmail) return [];
@@ -353,6 +408,66 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
         Boolean(s.signed_at)
     );
   }, [draft.signers, normalizedMyEmail]);
+
+  // Subscribe to BA presets metadata
+  useEffect(() => {
+    const unsub = onSnapshot(
+      doc(db, 'metadata', 'ba_presets'),
+      (snap) => {
+        if (snap.exists()) {
+          const data = snap.data();
+          setBaPresets(Array.isArray(data?.presets) ? (data.presets as BeritaAcaraPreset[]) : []);
+        } else {
+          setBaPresets([]);
+        }
+      },
+      (err) => {
+        console.warn('Failed to subscribe ba_presets:', err);
+      }
+    );
+    return () => unsub();
+  }, []);
+
+  // Subscribe to BA activity logs when viewing/editing a saved BA
+  useEffect(() => {
+    if (mode !== 'editor' || !draft.id) {
+      setBaActivities([]);
+      return;
+    }
+    setLoadingActivities(true);
+    const q = query(collection(db, 'activity_log'), where('task_id', '==', draft.id));
+    const unsub = onSnapshot(
+      q,
+      (snap) => {
+        const list = snap.docs
+          .map((d) => {
+            const data = d.data();
+            let createdAtStr = '';
+            if (data.created_at && typeof data.created_at.toDate === 'function') {
+              createdAtStr = data.created_at.toDate().toISOString();
+            } else if (typeof data.created_at === 'string') {
+              createdAtStr = data.created_at;
+            }
+            return {
+              id: d.id,
+              task_id: data.task_id,
+              user: data.user || 'User',
+              action: data.action || '',
+              details: data.details || '',
+              created_at: createdAtStr,
+            } as ActivityLog;
+          })
+          .sort((a, b) => (b.created_at || '').localeCompare(a.created_at || ''));
+        setBaActivities(list);
+        setLoadingActivities(false);
+      },
+      (err) => {
+        console.warn('Failed to load BA activity logs:', err);
+        setLoadingActivities(false);
+      }
+    );
+    return () => unsub();
+  }, [mode, draft.id]);
 
   // Keep non-creator preview synced with live Firestore updates
   useEffect(() => {
@@ -371,7 +486,7 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
     });
   }, [baList, mode, draft.id, isDraftCreator]);
 
-  // Open a specific BA when clicked from notification bell
+  // Open a specific BA when clicked from notification bell or deep link
   useEffect(() => {
     if (!openBaIdRequest) return;
     const found = baList.find((b) => b.id === openBaIdRequest);
@@ -380,6 +495,71 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
       onClearOpenBaIdRequest?.();
     }
   }, [openBaIdRequest, baList]);
+
+  // Consume cross-module prefill request (Tasks / Jadwal / Klaim -> Buat BA)
+  useEffect(() => {
+    if (!prefillRequest) return;
+    const base = createEmptyDraft();
+    const targetDate = prefillRequest.ba_date || base.ba_date;
+    const [yrStr, moStr] = targetDate.split('-');
+    const year = Number(yrStr) || base.period_year;
+    const month = Number(moStr) || base.period_month;
+
+    const subjName = prefillRequest.subject_name?.trim() || base.subject_name;
+    const subjCode =
+      prefillRequest.subject_code?.trim().toUpperCase() || getDefaultSubjectCode(subjName);
+    const extName = prefillRequest.external_party_name?.trim() || '';
+    const extCode =
+      prefillRequest.external_party_code?.trim().toUpperCase() ||
+      (extName ? getDefaultExternalCode(extName) : 'EXT');
+    const extType = prefillRequest.external_party_type?.trim() || 'WH';
+
+    setDraft({
+      ...base,
+      process_name: prefillRequest.process_name?.trim() || base.process_name,
+      subject_name: subjName,
+      subject_code: subjCode,
+      external_party_type: extType,
+      external_party_name: extName,
+      external_party_code: extCode,
+      period_month: month,
+      period_year: year,
+      period_label: getPeriodLabel(month, year),
+      ba_date: targetDate,
+      reconciliation_start_date: prefillRequest.reconciliation_start_date || targetDate,
+      reconciliation_end_date: prefillRequest.reconciliation_end_date || targetDate,
+      intro_purpose_text: prefillRequest.intro_purpose_text || '',
+      summary_tables: prefillRequest.summary_tables || [],
+      summary_mode: prefillRequest.summary_tables?.length ? 'table' : base.summary_mode,
+      email_subject:
+        prefillRequest.email_subject ||
+        buildSuggestedEmailSubject(extName, subjName, month, year),
+      linked_source_type: prefillRequest.linked_source_type,
+      linked_source_id: prefillRequest.linked_source_id,
+      linked_source_display_id: prefillRequest.linked_source_display_id,
+      linked_source_label: prefillRequest.linked_source_label,
+      linked_klaim_id: prefillRequest.linked_klaim_id,
+      linked_klaim_display_id: prefillRequest.linked_klaim_display_id,
+      ba_number: formatBaNumber({
+        subjectCode: subjCode,
+        externalPartyCode: extCode,
+        month,
+        year,
+        sequenceNumber: 0,
+        isDraft: true,
+      }),
+    });
+    setEmailSubjectEditedManually(Boolean(prefillRequest.email_subject));
+    setShowAdvancedTexts(Boolean(prefillRequest.intro_purpose_text));
+    setMobilePane('form');
+    setMode('editor');
+    onClearPrefillRequest?.();
+    toast.success(
+      `Formulir BA siap dari ${
+        prefillRequest.linked_source_display_id || prefillRequest.linked_source_label || 'modul terkait'
+      }.`
+    );
+  }, [prefillRequest]);
 
   // Keep computed BA number, period_label, and optional email_subject in sync
   useEffect(() => {
@@ -560,6 +740,7 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
 
   const getBaSignCategory = useCallback(
     (item: BeritaAcara): string => {
+      if (item.status === 'VOID') return 'Dibatalkan (Void)';
       const regSigners = (item.signers || []).filter((s) => Boolean(s.user_email));
       if (regSigners.length === 0) return 'Tanpa TTD Digital';
       const signedRegCount = regSigners.filter((s) => Boolean(s.signed_at)).length;
@@ -572,6 +753,21 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
     },
     [normalizedMyEmail]
   );
+
+  const matchingBaPresets = useMemo(() => {
+    const subjLower = (draft.subject_name || '').trim().toLowerCase();
+    const extLower = (draft.external_party_name || '').trim().toLowerCase();
+    return [...baPresets].sort((a, b) => {
+      const scoreA =
+        (a.subject_name.toLowerCase() === subjLower ? 2 : 0) +
+        (extLower && a.external_party_name.toLowerCase() === extLower ? 3 : 0);
+      const scoreB =
+        (b.subject_name.toLowerCase() === subjLower ? 2 : 0) +
+        (extLower && b.external_party_name.toLowerCase() === extLower ? 3 : 0);
+      if (scoreB !== scoreA) return scoreB - scoreA;
+      return (a.name || '').localeCompare(b.name || '', 'id');
+    });
+  }, [baPresets, draft.subject_name, draft.external_party_name]);
 
   const activeFiltersCount =
     selectedStatuses.length +
@@ -796,7 +992,15 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
         esc(item.external_party_name),
         esc(item.period_label || getPeriodLabel(item.period_month, item.period_year)),
         esc(item.ba_date || ''),
-        esc(item.status === 'FINAL' ? 'Final' : 'Draft'),
+        esc(
+          item.status === 'FINAL'
+            ? 'Final'
+            : item.status === 'REVISION_REQUESTED'
+            ? 'Perlu Revisi'
+            : item.status === 'VOID'
+            ? 'Void'
+            : 'Draft'
+        ),
         esc(ttdStr),
         esc(item.email_subject || ''),
         esc(item.created_by || ''),
@@ -875,6 +1079,13 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
       created_by: undefined,
       created_at: undefined,
       updated_at: undefined,
+      revision_note: undefined,
+      revision_requested_by: undefined,
+      revision_requested_by_email: undefined,
+      revision_requested_at: undefined,
+      void_reason: undefined,
+      voided_at: undefined,
+      voided_by: undefined,
       sequence_number: 0,
       status: 'DRAFT',
       period_month: month,
@@ -1230,22 +1441,45 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
     });
   };
 
+  const getBaDirectUrl = (baId: string): string => {
+    if (typeof window === 'undefined') return DASHBOARD_LINK_URL;
+    const host = window.location.hostname;
+    if (host === 'localhost' || host === '127.0.0.1') {
+      return DASHBOARD_LINK_URL;
+    }
+    const base = import.meta.env.BASE_URL || '/';
+    const normalizedBase = base.endsWith('/') ? base : `${base}/`;
+    return `${window.location.origin}${normalizedBase}?view=berita-acara&ba_id=${encodeURIComponent(
+      baId
+    )}`;
+  };
+
   const sendBaSignerNotifications = async (params: {
     baId: string;
     baNumber: string;
+    processName: string;
     subjectName: string;
     externalPartyName: string;
+    periodLabel: string;
+    baDate: string;
     signers: BeritaAcaraSigner[];
     isRevision?: boolean;
-  }): Promise<number> => {
+    sendEmail?: boolean;
+  }): Promise<{ inAppCount: number; emailSentCount: number; emailFailedCount: number }> => {
     const pendingRegistered = (params.signers || []).filter(
       (s) => s.user_email && !s.signed_at
     );
-    if (pendingRegistered.length === 0) return 0;
+    if (pendingRegistered.length === 0) {
+      return { inAppCount: 0, emailSentCount: 0, emailFailedCount: 0 };
+    }
 
     const batch = writeBatch(db);
     const seenEmails = new Set<string>();
-    let count = 0;
+    const recipients: Array<{
+      email: string;
+      recipientName: string;
+      roleLabel: string;
+    }> = [];
 
     for (const signer of pendingRegistered) {
       const emailLower = signer.user_email!.trim().toLowerCase();
@@ -1285,13 +1519,71 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
         },
         { merge: true }
       );
-      count++;
+      recipients.push({
+        email: signer.user_email!.trim(),
+        recipientName,
+        roleLabel: signer.role_label || 'Mengetahui',
+      });
     }
 
-    if (count > 0) {
+    if (recipients.length > 0) {
       await batch.commit();
     }
-    return count;
+
+    let emailSentCount = 0;
+    let emailFailedCount = 0;
+
+    if (params.sendEmail !== false && recipients.length > 0) {
+      const directUrl = getBaDirectUrl(params.baId);
+      const emailResults = await Promise.allSettled(
+        recipients.map(async (item) => {
+          const { subject, plainBody, htmlBody } = buildBaSignatureEmailContent({
+            baNumber: params.baNumber,
+            processName: params.processName,
+            subjectName: params.subjectName,
+            externalPartyName: params.externalPartyName,
+            periodLabel: params.periodLabel,
+            baDate: params.baDate,
+            recipientName: item.recipientName,
+            roleLabel: item.roleLabel,
+            creatorName: draft.created_by || currentUserName,
+            isRevision: params.isRevision,
+            appDirectUrl: directUrl,
+          });
+
+          const res = await apiFetch('/api/gas-proxy', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              action: 'sendEmail',
+              to: item.email,
+              subject,
+              body: plainBody,
+              htmlBody,
+            }),
+          });
+          const json = await res.json().catch(() => null);
+          if (!res.ok || (json && json.status && json.status !== 'success')) {
+            throw new Error(json?.message || json?.error || `HTTP ${res.status}`);
+          }
+        })
+      );
+
+      for (const result of emailResults) {
+        if (result.status === 'fulfilled') {
+          emailSentCount++;
+        } else {
+          emailFailedCount++;
+          console.warn('Failed to send BA signer email:', result.reason);
+        }
+      }
+    }
+
+    return {
+      inAppCount: recipients.length,
+      emailSentCount,
+      emailFailedCount,
+    };
   };
 
   const handleManualSendSignerNotifs = async () => {
@@ -1301,15 +1593,32 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
     }
     setIsSendingSignNotifs(true);
     try {
-      const count = await sendBaSignerNotifications({
+      const { inAppCount, emailSentCount, emailFailedCount } = await sendBaSignerNotifications({
         baId: draft.id,
         baNumber: draft.ba_number,
+        processName: draft.process_name,
         subjectName: draft.subject_name,
         externalPartyName: draft.external_party_name,
+        periodLabel: draft.period_label || getPeriodLabel(draft.period_month, draft.period_year),
+        baDate: draft.ba_date,
         signers: draft.signers,
+        sendEmail: true,
       });
-      if (count > 0) {
-        toast.success(`Notifikasi tanda tangan dikirim ke ${count} penandatangan terdaftar.`);
+      if (inAppCount > 0) {
+        if (emailSentCount === inAppCount) {
+          toast.success(
+            `Notifikasi aplikasi & email TTD dikirim ke ${inAppCount} penandatangan terdaftar.`
+          );
+        } else if (emailSentCount > 0) {
+          toast.success(
+            `Notifikasi aplikasi dikirim ke ${inAppCount} user (${emailSentCount} email terkirim, ${emailFailedCount} email gagal).`
+          );
+        } else {
+          toast(
+            `Notifikasi aplikasi dikirim ke ${inAppCount} user, namun pengiriman email gagal.`,
+            { icon: '⚠️' }
+          );
+        }
       } else {
         toast('Semua penandatangan terdaftar sudah menandatangani dokumen ini.');
       }
@@ -1321,9 +1630,345 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
     }
   };
 
+  const applyBaPreset = (preset: BeritaAcaraPreset) => {
+    const cleanSigners: BeritaAcaraSigner[] = (preset.signers || []).map((s, idx) => {
+      const cleaned: BeritaAcaraSigner = {
+        id: `sig_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 5)}`,
+        role_label: s.role_label || 'Mengetahui,',
+        party_side: s.party_side || 'SIRCLO',
+        name: s.name || '',
+        title: s.title || '',
+        is_certified: false,
+      };
+      if (s.user_email) cleaned.user_email = s.user_email;
+      if (s.user_name) cleaned.user_name = s.user_name;
+      return cleaned;
+    });
+
+    setDraft((prev) => ({
+      ...prev,
+      sirclo_parties: (preset.sirclo_parties || []).map((g, idx) => ({
+        id: `sp_${Date.now()}_${idx}`,
+        label: g.label || 'Tim',
+        membersText: g.membersText || '',
+      })),
+      external_parties: (preset.external_parties || []).map((g, idx) => ({
+        id: `ep_${Date.now()}_${idx}`,
+        label: g.label || 'Ops',
+        membersText: g.membersText || '',
+      })),
+      signers: cleanSigners,
+      signature_columns: preset.signature_columns || prev.signature_columns || 3,
+      signature_align: preset.signature_align || prev.signature_align || 'left',
+      signature_scale: preset.signature_scale || prev.signature_scale || 100,
+      signature_top_spacing: preset.signature_top_spacing ?? prev.signature_top_spacing ?? 0,
+      ...(preset.intro_purpose_text ? { intro_purpose_text: preset.intro_purpose_text } : {}),
+      ...(preset.closing_text ? { closing_text: preset.closing_text } : {}),
+    }));
+    toast.success(`Preset "${preset.name}" diterapkan.`);
+  };
+
+  const handleSaveAsPreset = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmedName = presetNameInput.trim();
+    if (!trimmedName) {
+      toast.error('Nama preset wajib diisi.');
+      return;
+    }
+    setIsSavingPreset(true);
+    try {
+      const cleanPresetSigners: BeritaAcaraSigner[] = (draft.signers || []).map((s, idx) => {
+        const cleaned: BeritaAcaraSigner = {
+          id: `psig_${idx + 1}`,
+          role_label: s.role_label || 'Mengetahui,',
+          party_side: s.party_side || 'SIRCLO',
+          name: s.name || '',
+          title: s.title || '',
+        };
+        if (s.user_email) cleaned.user_email = s.user_email;
+        if (s.user_name) cleaned.user_name = s.user_name;
+        return cleaned;
+      });
+
+      const newPreset: BeritaAcaraPreset = stripUndefinedDeep({
+        id: `preset_${Date.now()}`,
+        name: trimmedName.slice(0, 120),
+        subject_name: (draft.subject_name || '').trim(),
+        subject_code: (draft.subject_code || '').trim(),
+        external_party_type: (draft.external_party_type || '').trim(),
+        external_party_name: (draft.external_party_name || '').trim(),
+        external_party_code: (draft.external_party_code || '').trim(),
+        sirclo_parties: (draft.sirclo_parties || []).slice(0, 20),
+        external_parties: (draft.external_parties || []).slice(0, 20),
+        signers: cleanPresetSigners.slice(0, 30),
+        signature_columns: draft.signature_columns || 3,
+        signature_align: draft.signature_align || 'left',
+        signature_scale: draft.signature_scale || 100,
+        signature_top_spacing: draft.signature_top_spacing ?? 0,
+        intro_purpose_text: (draft.intro_purpose_text || '').trim() || undefined,
+        closing_text: (draft.closing_text || '').trim() || undefined,
+        created_by: currentUserName,
+        updated_at: new Date().toISOString(),
+      });
+
+      const merged = [
+        ...baPresets.filter((p) => p.name.trim().toLowerCase() !== trimmedName.toLowerCase()),
+        newPreset,
+      ];
+
+      await setDoc(doc(db, 'metadata', 'ba_presets'), { presets: merged }, { merge: true });
+      setSelectedPresetId(newPreset.id);
+      setSavePresetModalOpen(false);
+      toast.success(`Preset "${trimmedName}" disimpan untuk dipakai ulang.`);
+    } catch (err: any) {
+      console.error('Failed to save BA preset:', err);
+      toast.error(err?.message || 'Gagal menyimpan preset BA.');
+    } finally {
+      setIsSavingPreset(false);
+    }
+  };
+
+  const handleDeletePreset = async (presetId: string) => {
+    try {
+      const next = baPresets.filter((p) => p.id !== presetId);
+      await setDoc(doc(db, 'metadata', 'ba_presets'), { presets: next }, { merge: true });
+      if (selectedPresetId === presetId) setSelectedPresetId('');
+      toast.success('Preset dihapus.');
+    } catch (err: any) {
+      toast.error(err?.message || 'Gagal menghapus preset.');
+    }
+  };
+
+  const handleSubmitRevisionRequest = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!draft.id) return;
+    const trimmedNote = revisionNoteInput.trim();
+    if (!trimmedNote) {
+      toast.error('Tuliskan alasan / catatan revisi terlebih dahulu.');
+      return;
+    }
+
+    setIsSubmittingRevision(true);
+    const nowIso = new Date().toISOString();
+    try {
+      try {
+        await updateDoc(doc(db, 'berita_acara', draft.id), {
+          status: 'REVISION_REQUESTED',
+          revision_note: trimmedNote.slice(0, 1000),
+          revision_requested_by: currentUserName.slice(0, 150),
+          revision_requested_by_email: (currentUserEmail || '').slice(0, 200),
+          revision_requested_at: nowIso,
+          updated_at: serverTimestamp(),
+        });
+      } catch (err) {
+        handleFirestoreError(err, OperationType.UPDATE, `berita_acara/${draft.id}`);
+      }
+
+      try {
+        await addDoc(collection(db, 'activity_log'), {
+          task_id: draft.id,
+          user: currentUserName,
+          action: 'Requested Revision Berita Acara',
+          details: `${draft.ba_number} — ${trimmedNote}`,
+          created_at: serverTimestamp(),
+        });
+      } catch (logErr) {
+        console.warn('Revision activity log skipped:', logErr);
+      }
+
+      if (draft.created_by) {
+        try {
+          await setDoc(
+            doc(db, 'notifications', `ba_rev_${draft.id}_${Date.now()}`),
+            {
+              recipient: draft.created_by,
+              title: `Permintaan Revisi BA ${draft.ba_number}`,
+              message: `${currentUserName} meminta revisi BA ${draft.ba_number}: "${trimmedNote}"`,
+              type: 'Berita Acara',
+              ba_id: draft.id,
+              ba_number: draft.ba_number,
+              read: false,
+              created_at: serverTimestamp(),
+            },
+            { merge: true }
+          );
+        } catch (notifErr) {
+          console.warn('Revision notification failed:', notifErr);
+        }
+
+        const creatorUser = users.find(
+          (u) =>
+            (draft.authorId && u.id === draft.authorId) ||
+            (u.name || '').trim().toLowerCase() === (draft.created_by || '').trim().toLowerCase()
+        );
+        if (creatorUser?.email) {
+          try {
+            const { subject, plainBody, htmlBody } = buildBaRevisionRequestEmailContent({
+              baNumber: draft.ba_number,
+              processName: draft.process_name,
+              subjectName: draft.subject_name,
+              externalPartyName: draft.external_party_name,
+              creatorName: draft.created_by,
+              requestedByName: currentUserName,
+              revisionNote: trimmedNote,
+              appDirectUrl: getBaDirectUrl(draft.id),
+            });
+            await apiFetch('/api/gas-proxy', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                action: 'sendEmail',
+                to: creatorUser.email,
+                subject,
+                body: plainBody,
+                htmlBody,
+              }),
+            });
+          } catch (emailErr) {
+            console.warn('Revision email skipped:', emailErr);
+          }
+        }
+      }
+
+      setDraft((prev) => ({
+        ...prev,
+        status: 'REVISION_REQUESTED',
+        revision_note: trimmedNote,
+        revision_requested_by: currentUserName,
+        revision_requested_by_email: currentUserEmail,
+        revision_requested_at: nowIso,
+      }));
+      setRevisionModalOpen(false);
+      setRevisionNoteInput('');
+      toast.success('Permintaan revisi dikirim ke pembuat BA.');
+    } catch (err: any) {
+      toast.error(err?.message || 'Gagal mengirim permintaan revisi.');
+    } finally {
+      setIsSubmittingRevision(false);
+    }
+  };
+
+  const handleConfirmVoidBa = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!draft.id || !isDraftCreator) return;
+    const trimmedReason = voidReasonInput.trim();
+    if (!trimmedReason) {
+      toast.error('Alasan pembatalan (Void) wajib diisi.');
+      return;
+    }
+
+    setIsVoidingBa(true);
+    const nowIso = new Date().toISOString();
+    try {
+      try {
+        await updateDoc(doc(db, 'berita_acara', draft.id), {
+          status: 'VOID',
+          void_reason: trimmedReason.slice(0, 500),
+          voided_at: nowIso,
+          voided_by: currentUserName.slice(0, 150),
+          updated_at: serverTimestamp(),
+        });
+      } catch (err) {
+        handleFirestoreError(err, OperationType.UPDATE, `berita_acara/${draft.id}`);
+      }
+
+      try {
+        await addDoc(collection(db, 'activity_log'), {
+          task_id: draft.id,
+          user: currentUserName,
+          action: 'Voided Berita Acara',
+          details: `${draft.ba_number} dibatalkan. Alasan: ${trimmedReason}`,
+          created_at: serverTimestamp(),
+        });
+      } catch (logErr) {
+        console.warn('Void activity log skipped:', logErr);
+      }
+
+      // Notify assigned registered signers that this BA has been voided
+      const registered = (draft.signers || []).filter((s) => Boolean(s.user_email));
+      if (registered.length > 0) {
+        const seen = new Set<string>();
+        const batch = writeBatch(db);
+        const emailTargets: { email: string; name: string }[] = [];
+        for (const s of registered) {
+          const emailLower = s.user_email!.trim().toLowerCase();
+          if (seen.has(emailLower)) continue;
+          seen.add(emailLower);
+          const matched = users.find((u) => u.email.trim().toLowerCase() === emailLower);
+          const recName = matched?.name || s.user_name || s.name;
+          if (!recName) continue;
+          batch.set(
+            doc(db, 'notifications', `ba_void_${draft.id}_${emailLower.replace(/[^a-z0-9]/g, '_')}`),
+            {
+              recipient: recName,
+              recipient_email: s.user_email,
+              title: `BA ${draft.ba_number} Dibatalkan (VOID)`,
+              message: `Berita Acara ${draft.ba_number} telah dibatalkan oleh ${currentUserName}. Alasan: ${trimmedReason}`,
+              type: 'Berita Acara',
+              ba_id: draft.id,
+              ba_number: draft.ba_number,
+              read: false,
+              created_at: serverTimestamp(),
+            },
+            { merge: true }
+          );
+          emailTargets.push({ email: s.user_email!.trim(), name: recName });
+        }
+        try {
+          await batch.commit();
+        } catch (notifErr) {
+          console.warn('Void notification batch failed:', notifErr);
+        }
+        await Promise.allSettled(
+          emailTargets.map((t) => {
+            const { subject, plainBody, htmlBody } = buildBaVoidEmailContent({
+              baNumber: draft.ba_number,
+              subjectName: draft.subject_name,
+              externalPartyName: draft.external_party_name,
+              recipientName: t.name,
+              voidedBy: currentUserName,
+              voidReason: trimmedReason,
+              appDirectUrl: getBaDirectUrl(draft.id!),
+            });
+            return apiFetch('/api/gas-proxy', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                action: 'sendEmail',
+                to: t.email,
+                subject,
+                body: plainBody,
+                htmlBody,
+              }),
+            });
+          })
+        );
+      }
+
+      setDraft((prev) => ({
+        ...prev,
+        status: 'VOID',
+        void_reason: trimmedReason,
+        voided_at: nowIso,
+        voided_by: currentUserName,
+      }));
+      setVoidModalOpen(false);
+      setVoidReasonInput('');
+      toast.success(`Berita Acara ${draft.ba_number} ditandai VOID / Dibatalkan.`);
+    } catch (err: any) {
+      toast.error(err?.message || 'Gagal membatalkan (Void) Berita Acara.');
+    } finally {
+      setIsVoidingBa(false);
+    }
+  };
+
   const handleSignBaSlot = async (signatureDataUrl: string, targetSignerId?: string) => {
     if (!normalizedMyEmail) {
       toast.error('Email akun tidak ditemukan.');
+      return;
+    }
+    if (draft.status === 'VOID') {
+      toast.error('Berita Acara ini telah dibatalkan (VOID) dan tidak dapat ditandatangani.');
       return;
     }
 
@@ -1369,6 +2014,7 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
     try {
       const baRef = doc(db, 'berita_acara', draft.id);
       let updatedSigners: BeritaAcaraSigner[] = [];
+      let wasAlreadyAllSigned = false;
 
       try {
         updatedSigners = await runTransaction(db, async (tx) => {
@@ -1377,6 +2023,12 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
             throw new Error('Dokumen Berita Acara tidak ditemukan.');
           }
           const existing = snap.data() as BeritaAcara;
+          if (existing.status === 'VOID') {
+            throw new Error('Dokumen BA telah dibatalkan (VOID).');
+          }
+          const prevReg = (existing.signers || []).filter((s) => Boolean(s.user_email));
+          wasAlreadyAllSigned =
+            prevReg.length > 0 && prevReg.every((s) => Boolean(s.signed_at));
           const nextSigners = stripUndefinedDeep(applySignatureToSignersList(existing.signers || []));
           tx.update(baRef, {
             signers: nextSigners,
@@ -1416,6 +2068,10 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
         // Notification doc may not exist if signed directly
       }
 
+      const regSigners = updatedSigners.filter((s) => Boolean(s.user_email));
+      const allSignedNow =
+        regSigners.length > 0 && regSigners.every((s) => Boolean(s.signed_at));
+
       // Notify BA creator if signed by someone else
       if (draft.created_by && draft.created_by !== currentUserName) {
         try {
@@ -1439,7 +2095,79 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
         }
       }
 
-      toast.success('Berita Acara berhasil ditandatangani (ICSystem Certified).');
+      // Special 100% Completed notification + email when last pending signer signs
+      if (allSignedNow && !wasAlreadyAllSigned && draft.created_by) {
+        try {
+          await addDoc(collection(db, 'activity_log'), {
+            task_id: draft.id,
+            user: currentUserName,
+            action: 'All Signers Completed Berita Acara',
+            details: `${draft.ba_number} — Seluruh penandatangan digital (100%) telah menandatangani.`,
+            created_at: serverTimestamp(),
+          });
+        } catch {
+          // Non-critical log
+        }
+
+        try {
+          await setDoc(
+            doc(db, 'notifications', `ba_all_signed_${draft.id}`),
+            {
+              recipient: draft.created_by,
+              title: `BA ${draft.ba_number} 100% Lengkap Ditandatangani`,
+              message: `Seluruh penandatangan digital pada Berita Acara ${draft.ba_number} telah selesai menandatangani. Dokumen siap diarsipkan.`,
+              type: 'Berita Acara',
+              ba_id: draft.id,
+              ba_number: draft.ba_number,
+              read: false,
+              created_at: serverTimestamp(),
+            },
+            { merge: true }
+          );
+        } catch (compNotifErr) {
+          console.warn('All-signed in-app notification skipped:', compNotifErr);
+        }
+
+        const creatorUser = users.find(
+          (u) =>
+            (draft.authorId && u.id === draft.authorId) ||
+            (u.name || '').trim().toLowerCase() === (draft.created_by || '').trim().toLowerCase()
+        );
+        if (creatorUser?.email) {
+          try {
+            const { subject, plainBody, htmlBody } = buildBaCompletedEmailContent({
+              baNumber: draft.ba_number,
+              processName: draft.process_name,
+              subjectName: draft.subject_name,
+              externalPartyName: draft.external_party_name,
+              periodLabel:
+                draft.period_label || getPeriodLabel(draft.period_month, draft.period_year),
+              creatorName: draft.created_by,
+              signerNames: regSigners.map((s) => s.name || s.user_name || s.user_email || '-'),
+              appDirectUrl: getBaDirectUrl(draft.id),
+            });
+            await apiFetch('/api/gas-proxy', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                action: 'sendEmail',
+                to: creatorUser.email,
+                subject,
+                body: plainBody,
+                htmlBody,
+              }),
+            });
+          } catch (compEmailErr) {
+            console.warn('All-signed completion email skipped:', compEmailErr);
+          }
+        }
+      }
+
+      toast.success(
+        allSignedNow
+          ? 'Berita Acara berhasil ditandatangani — Seluruh TTD digital (100%) kini lengkap!'
+          : 'Berita Acara berhasil ditandatangani (ICSystem Certified).'
+      );
     } catch (err: any) {
       console.error('Failed to digitally sign BA:', err);
       toast.error(err?.message || 'Gagal menandatangani Berita Acara.');
@@ -1449,6 +2177,10 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
   };
 
   const handleTriggerSignNow = (signerId?: string) => {
+    if (draft.status === 'VOID') {
+      toast.error('Berita Acara ini telah dibatalkan (VOID).');
+      return;
+    }
     if (!myDigitalSignature) {
       setPendingSignSetupTarget({ signerId });
       setIsSignatureModalOpen(true);
@@ -1531,6 +2263,7 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
 
     const signedSigners = getSignedSignersOnExistingBa();
     if (draft.id && (targetStatus === 'FINAL' || signedSigners.length > 0)) {
+      setSendEmailOnSave(true);
       setSaveConfirmModal({
         targetStatus,
         signedSigners,
@@ -1538,12 +2271,13 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
       return;
     }
 
-    void executeSaveBa(targetStatus, false);
+    void executeSaveBa(targetStatus, false, true);
   };
 
   const executeSaveBa = async (
     targetStatus: 'DRAFT' | 'FINAL',
-    resetExistingSignatures: boolean
+    resetExistingSignatures: boolean,
+    shouldSendEmail = true
   ) => {
     const uid = validateDraftForSave();
     if (!uid) return;
@@ -1634,6 +2368,18 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
         attachment_tables: draft.attachment_tables.slice(0, 20),
         attachment_images: draft.attachment_images.slice(0, 10),
         email_subject: (draft.email_subject || '').trim().slice(0, 250),
+        linked_source_type: draft.linked_source_type || undefined,
+        linked_source_id: draft.linked_source_id ? draft.linked_source_id.slice(0, 128) : undefined,
+        linked_source_display_id: draft.linked_source_display_id
+          ? draft.linked_source_display_id.slice(0, 120)
+          : undefined,
+        linked_source_label: draft.linked_source_label
+          ? draft.linked_source_label.slice(0, 250)
+          : undefined,
+        linked_klaim_id: draft.linked_klaim_id ? draft.linked_klaim_id.slice(0, 128) : undefined,
+        linked_klaim_display_id: draft.linked_klaim_display_id
+          ? draft.linked_klaim_display_id.slice(0, 120)
+          : undefined,
         status: targetStatus,
       });
 
@@ -1648,13 +2394,31 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
 
       if (draft.id) {
         const docPath = `berita_acara/${draft.id}`;
+        const updateBody: Record<string, any> = {
+          ...approxPayload,
+          authorId: draft.authorId || uid,
+          created_by: draft.created_by || currentUserName,
+          updated_at: serverTimestamp(),
+        };
+        if (targetStatus === 'FINAL') {
+          updateBody.revision_note = deleteField();
+          updateBody.revision_requested_by = deleteField();
+          updateBody.revision_requested_by_email = deleteField();
+          updateBody.revision_requested_at = deleteField();
+        }
+        if (!draft.linked_klaim_id) {
+          updateBody.linked_klaim_id = deleteField();
+          updateBody.linked_klaim_display_id = deleteField();
+        }
+        if (!draft.linked_source_id) {
+          updateBody.linked_source_type = deleteField();
+          updateBody.linked_source_id = deleteField();
+          updateBody.linked_source_display_id = deleteField();
+          updateBody.linked_source_label = deleteField();
+        }
+
         try {
-          await updateDoc(doc(db, 'berita_acara', draft.id), {
-            ...approxPayload,
-            authorId: draft.authorId || uid,
-            created_by: draft.created_by || currentUserName,
-            updated_at: serverTimestamp(),
-          });
+          await updateDoc(doc(db, 'berita_acara', draft.id), updateBody);
         } catch (err) {
           handleFirestoreError(err, OperationType.UPDATE, docPath);
         }
@@ -1676,18 +2440,30 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
         setDraft((prev) => ({
           ...prev,
           ...approxPayload,
+          ...(targetStatus === 'FINAL'
+            ? {
+                revision_note: undefined,
+                revision_requested_by: undefined,
+                revision_requested_by_email: undefined,
+                revision_requested_at: undefined,
+              }
+            : {}),
         }));
 
-        let notifiedCount = 0;
+        let notifStats = { inAppCount: 0, emailSentCount: 0, emailFailedCount: 0 };
         if (targetStatus === 'FINAL') {
           try {
-            notifiedCount = await sendBaSignerNotifications({
+            notifStats = await sendBaSignerNotifications({
               baId: draft.id,
               baNumber: finalBaNumber,
+              processName: approxPayload.process_name,
               subjectName: approxPayload.subject_name,
               externalPartyName: approxPayload.external_party_name,
+              periodLabel: approxPayload.period_label,
+              baDate: approxPayload.ba_date,
               signers: approxPayload.signers,
               isRevision: resetExistingSignatures,
+              sendEmail: shouldSendEmail,
             });
           } catch (notifErr) {
             console.warn('Signer notification dispatch failed:', notifErr);
@@ -1695,16 +2471,22 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
         }
 
         if (targetStatus === 'FINAL') {
+          const emailSuffix =
+            notifStats.emailSentCount > 0
+              ? ` & ${notifStats.emailSentCount} email`
+              : shouldSendEmail && notifStats.emailFailedCount > 0
+              ? ' (email gagal terkirim)'
+              : '';
           if (resetExistingSignatures) {
             toast.success(
-              notifiedCount > 0
-                ? `BA ${finalBaNumber} diperbarui, tanda tangan di-reset & notifikasi TTD ulang dikirim ke ${notifiedCount} user.`
+              notifStats.inAppCount > 0
+                ? `BA ${finalBaNumber} diperbarui, tanda tangan di-reset & notif TTD ulang dikirim ke ${notifStats.inAppCount} user${emailSuffix}.`
                 : `Berita Acara ${finalBaNumber} diperbarui & tanda tangan di-reset.`
             );
           } else {
             toast.success(
-              notifiedCount > 0
-                ? `Berita Acara ${finalBaNumber} disimpan & notifikasi TTD dikirim ke ${notifiedCount} user.`
+              notifStats.inAppCount > 0
+                ? `Berita Acara ${finalBaNumber} disimpan & notif TTD dikirim ke ${notifStats.inAppCount} user${emailSuffix}.`
                 : `Berita Acara ${finalBaNumber} berhasil disimpan.`
             );
           }
@@ -1749,25 +2531,35 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
           ...approxPayload,
         }));
 
-        let notifiedCount = 0;
+        let notifStats = { inAppCount: 0, emailSentCount: 0, emailFailedCount: 0 };
         if (targetStatus === 'FINAL') {
           try {
-            notifiedCount = await sendBaSignerNotifications({
+            notifStats = await sendBaSignerNotifications({
               baId: newDocRef.id,
               baNumber: finalBaNumber,
+              processName: approxPayload.process_name,
               subjectName: approxPayload.subject_name,
               externalPartyName: approxPayload.external_party_name,
+              periodLabel: approxPayload.period_label,
+              baDate: approxPayload.ba_date,
               signers: approxPayload.signers,
+              sendEmail: shouldSendEmail,
             });
           } catch (notifErr) {
             console.warn('Signer notification dispatch failed:', notifErr);
           }
         }
 
+        const emailSuffix =
+          notifStats.emailSentCount > 0
+            ? ` & ${notifStats.emailSentCount} email`
+            : shouldSendEmail && notifStats.emailFailedCount > 0
+            ? ' (email gagal terkirim)'
+            : '';
         toast.success(
           targetStatus === 'FINAL'
-            ? notifiedCount > 0
-              ? `Berita Acara ${finalBaNumber} diterbitkan & notifikasi TTD dikirim ke ${notifiedCount} user.`
+            ? notifStats.inAppCount > 0
+              ? `Berita Acara ${finalBaNumber} diterbitkan & notif TTD dikirim ke ${notifStats.inAppCount} user${emailSuffix}.`
               : `Berita Acara ${finalBaNumber} berhasil diterbitkan & disimpan.`
             : 'Draft Berita Acara berhasil disimpan.'
         );
@@ -1956,7 +2748,9 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
                       <div className="space-y-1">
                         {[
                           { value: 'FINAL', label: 'Final' },
+                          { value: 'REVISION_REQUESTED', label: 'Perlu Revisi' },
                           { value: 'DRAFT', label: 'Draft' },
+                          { value: 'VOID', label: 'Void / Dibatalkan' },
                         ].map((st) => (
                           <label
                             key={`fst-${st.value}`}
@@ -2134,22 +2928,26 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
                       onClick={(e) => e.stopPropagation()}
                     >
                       <div className="space-y-1">
-                        {['Menunggu TTD Saya', 'Belum Lengkap', 'Lengkap', 'Tanpa TTD Digital'].map(
-                          (cat) => (
-                            <label
-                              key={`fttd-${cat}`}
-                              className="flex items-center gap-2 p-1.5 hover:bg-[var(--bg-primary)] rounded cursor-pointer"
-                            >
-                              <input
-                                type="checkbox"
-                                checked={selectedSignStatuses.includes(cat)}
-                                onChange={() => toggleArrayItem(setSelectedSignStatuses, cat)}
-                                className="rounded border-gray-300 dark:border-gray-600 bg-[var(--bg-primary)] h-3.5 w-3.5"
-                              />
-                              <span className="text-sm text-[var(--text-primary)]">{cat}</span>
-                            </label>
-                          )
-                        )}
+                        {[
+                          'Menunggu TTD Saya',
+                          'Belum Lengkap',
+                          'Lengkap',
+                          'Tanpa TTD Digital',
+                          'Dibatalkan (Void)',
+                        ].map((cat) => (
+                          <label
+                            key={`fttd-${cat}`}
+                            className="flex items-center gap-2 p-1.5 hover:bg-[var(--bg-primary)] rounded cursor-pointer"
+                          >
+                            <input
+                              type="checkbox"
+                              checked={selectedSignStatuses.includes(cat)}
+                              onChange={() => toggleArrayItem(setSelectedSignStatuses, cat)}
+                              className="rounded border-gray-300 dark:border-gray-600 bg-[var(--bg-primary)] h-3.5 w-3.5"
+                            />
+                            <span className="text-sm text-[var(--text-primary)]">{cat}</span>
+                          </label>
+                        ))}
                       </div>
                     </div>
                   </div>
@@ -2419,8 +3217,19 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
                               style={{ maxWidth: colWidths.process_name }}
                               title={`${item.process_name} — ${item.subject_name}`}
                             >
-                              <div className="font-medium text-[var(--text-primary)] truncate">
-                                {item.process_name} — {item.subject_name}
+                              <div className="font-medium text-[var(--text-primary)] truncate flex items-center gap-1.5">
+                                <span className="truncate">
+                                  {item.process_name} — {item.subject_name}
+                                </span>
+                                {(item.linked_source_display_id || item.linked_klaim_display_id) && (
+                                  <span
+                                    className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-blue-500/10 text-blue-600 dark:text-blue-400 text-[10px] font-mono shrink-0"
+                                    title={`Terkait: ${item.linked_source_display_id || ''} ${item.linked_klaim_display_id || ''}`}
+                                  >
+                                    <Link2 className="w-2.5 h-2.5" />
+                                    {item.linked_klaim_display_id || item.linked_source_display_id}
+                                  </span>
+                                )}
                               </div>
                               {item.email_subject && (
                                 <div className="text-xs text-[var(--text-muted)] truncate">
@@ -2457,17 +3266,31 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
                             >
                               <span
                                 className={`inline-flex items-center px-2 py-0.5 rounded text-xs font-medium ${
-                                  item.status === 'FINAL' ? 'badge-success' : 'badge-warning'
+                                  item.status === 'FINAL'
+                                    ? 'badge-success'
+                                    : item.status === 'REVISION_REQUESTED'
+                                    ? 'bg-red-500/15 text-red-600 dark:text-red-400 border border-red-500/30'
+                                    : item.status === 'VOID'
+                                    ? 'bg-zinc-500/15 text-zinc-500 line-through border border-zinc-500/20'
+                                    : 'badge-warning'
                                 }`}
                               >
-                                {item.status === 'FINAL' ? 'Final' : 'Draft'}
+                                {item.status === 'FINAL'
+                                  ? 'Final'
+                                  : item.status === 'REVISION_REQUESTED'
+                                  ? 'Perlu Revisi'
+                                  : item.status === 'VOID'
+                                  ? 'Void'
+                                  : 'Draft'}
                               </span>
                             </td>
                             <td
                               className="px-4 py-2 truncate"
                               style={{ maxWidth: colWidths.ttd_digital }}
                             >
-                              {regSigners.length === 0 ? (
+                              {item.status === 'VOID' ? (
+                                <span className="text-xs text-[var(--text-muted)]">Void</span>
+                              ) : regSigners.length === 0 ? (
                                 <span className="text-xs text-[var(--text-muted)]">-</span>
                               ) : (
                                 <span
@@ -2675,10 +3498,22 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
             </span>
             <span
               className={`px-2 py-0.5 rounded text-[11px] font-semibold shrink-0 ${
-                draft.status === 'FINAL' ? 'badge-success' : 'badge-warning'
+                draft.status === 'FINAL'
+                  ? 'badge-success'
+                  : draft.status === 'REVISION_REQUESTED'
+                  ? 'bg-red-500/15 text-red-600 dark:text-red-400 border border-red-500/30'
+                  : draft.status === 'VOID'
+                  ? 'bg-zinc-500/15 text-zinc-500 line-through border border-zinc-500/20'
+                  : 'badge-warning'
               }`}
             >
-              {draft.status === 'FINAL' ? 'Final' : 'Draft'}
+              {draft.status === 'FINAL'
+                ? 'Final'
+                : draft.status === 'REVISION_REQUESTED'
+                ? 'Perlu Revisi'
+                : draft.status === 'VOID'
+                ? 'Void'
+                : 'Draft'}
             </span>
             {!isDraftCreator && (
               <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-medium bg-[var(--bg-secondary)] border border-[var(--border-color)] text-[var(--text-secondary)] shrink-0">
@@ -2689,8 +3524,8 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
           </div>
         </div>
 
-        {/* Mobile View Switch (only for creator) */}
-        {isDraftCreator && (
+        {/* Mobile View Switch (only for creator when not Void) */}
+        {isDraftCreator && !isDraftVoid && (
           <div className="flex lg:hidden border border-[var(--border-color)] rounded overflow-hidden">
             <button
               onClick={() => setMobilePane('form')}
@@ -2718,21 +3553,35 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
         <div className="flex items-center gap-2 shrink-0 flex-wrap">
           {(isDraftCreator ||
             myPendingSignersOnDraft.length > 0 ||
-            mySignedSignersOnDraft.length > 0) && (
+            mySignedSignersOnDraft.length > 0) &&
+            !isDraftVoid && (
+              <button
+                type="button"
+                onClick={() => {
+                  setPendingSignSetupTarget(null);
+                  setIsSignatureModalOpen(true);
+                }}
+                className="btn-secondary text-xs py-1.5 px-2.5 inline-flex items-center gap-1.5 border border-[var(--border-color)]"
+                title="Atur Tanda Tangan Digital Saya"
+              >
+                <PenTool className="w-3.5 h-3.5 text-[var(--accent-color)]" />
+                <span className="hidden md:inline">TTD Saya</span>
+              </button>
+            )}
+          {!isDraftCreator && myPendingSignersOnDraft.length > 0 && draft.status === 'FINAL' && (
             <button
               type="button"
               onClick={() => {
-                setPendingSignSetupTarget(null);
-                setIsSignatureModalOpen(true);
+                setRevisionNoteInput('');
+                setRevisionModalOpen(true);
               }}
-              className="btn-secondary text-xs py-1.5 px-2.5 inline-flex items-center gap-1.5 border border-[var(--border-color)]"
-              title="Atur Tanda Tangan Digital Saya"
+              className="px-3 py-1.5 rounded text-xs font-semibold bg-red-500/10 hover:bg-red-500/20 text-red-600 dark:text-red-400 border border-red-500/30 inline-flex items-center gap-1.5 transition-colors"
             >
-              <PenTool className="w-3.5 h-3.5 text-[var(--accent-color)]" />
-              <span className="hidden md:inline">TTD Saya</span>
+              <MessageSquareWarning className="w-3.5 h-3.5" />
+              Minta Revisi
             </button>
           )}
-          {myPendingSignersOnDraft.length > 0 && (
+          {myPendingSignersOnDraft.length > 0 && !isDraftVoid && (
             <button
               type="button"
               onClick={() => handleTriggerSignNow()}
@@ -2747,7 +3596,7 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
               Tanda Tangani Sekarang
             </button>
           )}
-          {isDraftCreator && (
+          {isDraftCreator && !isDraftVoid && (
             <button
               onClick={() => handleRequestSaveBa('DRAFT')}
               disabled={isSaving}
@@ -2779,7 +3628,31 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
             <Printer className="w-3.5 h-3.5" />
             <span className="hidden sm:inline">Cetak</span>
           </button>
-          {isDraftCreator && (
+          {isDraftCreator && draft.id && !isDraftVoid && (
+            <button
+              type="button"
+              onClick={() => {
+                setVoidReasonInput('');
+                setVoidModalOpen(true);
+              }}
+              className="px-2.5 py-1.5 rounded text-xs font-semibold bg-red-500/10 hover:bg-red-500/20 text-red-600 dark:text-red-400 border border-red-500/30 inline-flex items-center gap-1.5 transition-colors"
+              title="Batalkan (Void) BA ini"
+            >
+              <Ban className="w-3.5 h-3.5" />
+              <span className="hidden md:inline">Void BA</span>
+            </button>
+          )}
+          {isDraftVoid && draft.id && (
+            <button
+              type="button"
+              onClick={() => duplicateToNewEditor(draft as BeritaAcara)}
+              className="btn-primary text-xs md:text-sm py-1.5 px-3 inline-flex items-center gap-1.5"
+            >
+              <Copy className="w-3.5 h-3.5" />
+              Duplikasi BA Baru
+            </button>
+          )}
+          {isDraftCreator && !isDraftVoid && (
             <button
               onClick={() => handleRequestSaveBa('FINAL')}
               disabled={isSaving}
@@ -2792,15 +3665,31 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
         </div>
       </div>
 
-      {/* Split Workspace (Creator sees Form + Preview; Non-creator & assigned signers see Preview only) */}
+      {/* Split Workspace (Creator sees Form + Preview; Non-creator or Void BA sees Preview only) */}
       <div className="flex-1 flex min-h-0 overflow-hidden ba-print-scroll-wrapper">
-        {/* LEFT PANE: FORM BUILDER (CREATOR ONLY) */}
-        {isDraftCreator && (
+        {/* LEFT PANE: FORM BUILDER (CREATOR ONLY & NON-VOID) */}
+        {isDraftCreator && !isDraftVoid && (
           <div
             className={`no-print w-full lg:w-[46%] xl:w-[44%] border-r border-[var(--border-color)] bg-[var(--bg-body)] overflow-y-auto p-4 space-y-4 ${
               mobilePane === 'preview' ? 'hidden lg:block' : 'block'
             }`}
           >
+            {draft.status === 'REVISION_REQUESTED' && (
+              <div className="bg-red-500/10 border border-red-500/35 rounded-lg p-3.5 space-y-1">
+                <div className="flex items-center gap-2 text-red-600 dark:text-red-400">
+                  <MessageSquareWarning className="w-4 h-4 shrink-0" />
+                  <p className="text-xs font-bold">
+                    Permintaan Revisi dari {draft.revision_requested_by || 'Penandatangan'}
+                  </p>
+                </div>
+                <p className="text-xs text-[var(--text-primary)] whitespace-pre-wrap pl-6">
+                  {draft.revision_note || '-'}
+                </p>
+                <p className="text-[11px] text-[var(--text-muted)] pl-6">
+                  Setelah memperbarui dokumen, klik <strong>Simpan Perubahan</strong> untuk menerbitkan kembali &amp; mengirim ulang permintaan tanda tangan.
+                </p>
+              </div>
+            )}
           {/* Section 1: Header & Penomoran BA */}
           <section className="bg-[var(--bg-surface)] border border-[var(--border-color)] rounded-lg p-4 space-y-3">
             <div className="flex items-center justify-between border-b border-[var(--border-color)] pb-2">
@@ -2959,6 +3848,165 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
                 />
               </div>
             </div>
+
+            {/* Cross-Module Link & Data Klaim Link */}
+            <div className="pt-2 border-t border-[var(--border-color)]/70 space-y-2">
+              {draft.linked_source_id && (
+                <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded bg-blue-500/10 border border-blue-500/25 text-xs">
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <Link2 className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                    <span className="truncate text-[var(--text-primary)]">
+                      Sumber:{' '}
+                      <strong className="uppercase">{draft.linked_source_type}</strong>{' '}
+                      <span className="font-mono">
+                        {draft.linked_source_display_id || draft.linked_source_label}
+                      </span>
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1 shrink-0">
+                    {onNavigateToLinkedSource && draft.linked_source_type && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onNavigateToLinkedSource(
+                            draft.linked_source_type!,
+                            draft.linked_source_id!
+                          )
+                        }
+                        className="text-blue-600 hover:underline inline-flex items-center gap-0.5 text-[11px] font-medium"
+                      >
+                        Buka <ExternalLink className="w-3 h-3" />
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setDraft((prev) => ({
+                          ...prev,
+                          linked_source_type: undefined,
+                          linked_source_id: undefined,
+                          linked_source_display_id: undefined,
+                          linked_source_label: undefined,
+                        }))
+                      }
+                      className="p-0.5 text-[var(--text-muted)] hover:text-red-500"
+                      title="Lepas tautan sumber"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {dataKlaim.length > 0 && (
+                <div>
+                  <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1 flex items-center gap-1">
+                    <Link2 className="w-3 h-3" /> Tautkan ke Data List Klaim (Opsional)
+                  </label>
+                  <div className="flex items-center gap-1.5">
+                    <select
+                      value={draft.linked_klaim_id || ''}
+                      onChange={(e) => {
+                        const kid = e.target.value;
+                        const matched = dataKlaim.find((k) => k.id === kid);
+                        setDraft((prev) => ({
+                          ...prev,
+                          linked_klaim_id: matched ? matched.id : undefined,
+                          linked_klaim_display_id: matched
+                            ? matched.display_id || matched.invoice_no || matched.id
+                            : undefined,
+                        }));
+                      }}
+                      className="input-field py-1.5 text-xs flex-1 min-w-0"
+                    >
+                      <option value="">-- Tidak ada tautan Klaim --</option>
+                      {dataKlaim.map((k) => (
+                        <option key={k.id} value={k.id}>
+                          {k.display_id || 'Klaim'} — {k.whp_name} ({k.claim_type}
+                          {k.invoice_no ? ` • ${k.invoice_no}` : ''})
+                        </option>
+                      ))}
+                    </select>
+                    {draft.linked_klaim_id && onNavigateToLinkedSource && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onNavigateToLinkedSource('klaim', draft.linked_klaim_id!)
+                        }
+                        className="btn-secondary p-1.5 border border-[var(--border-color)] text-[var(--accent-color)]"
+                        title="Buka Data List Klaim terkait"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+          </section>
+
+          {/* Quick Preset Template Picker */}
+          <section className="bg-[var(--bg-surface)] border border-[var(--border-color)] rounded-lg p-3.5 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-bold text-[var(--text-primary)] inline-flex items-center gap-1.5">
+                <Bookmark className="w-3.5 h-3.5 text-[var(--accent-color)]" />
+                Template Preset PIC &amp; Penandatangan
+              </span>
+              <button
+                type="button"
+                onClick={() => {
+                  setPresetNameInput(
+                    `${draft.subject_name || 'BA'} — ${draft.external_party_name || 'Umum'}`
+                  );
+                  setSavePresetModalOpen(true);
+                }}
+                className="text-xs font-medium text-[var(--accent-color)] hover:underline inline-flex items-center gap-1"
+              >
+                <BookmarkPlus className="w-3.5 h-3.5" /> Simpan sebagai Preset
+              </button>
+            </div>
+            {matchingBaPresets.length > 0 ? (
+              <div className="flex items-center gap-1.5">
+                <select
+                  value={selectedPresetId}
+                  onChange={(e) => setSelectedPresetId(e.target.value)}
+                  className="input-field py-1.5 text-xs flex-1 min-w-0"
+                >
+                  <option value="">-- Pilih Preset Tersimpan --</option>
+                  {matchingBaPresets.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name} ({p.signers?.length || 0} TTD)
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  disabled={!selectedPresetId}
+                  onClick={() => {
+                    const target = baPresets.find((p) => p.id === selectedPresetId);
+                    if (target) applyBaPreset(target);
+                  }}
+                  className="btn-secondary py-1.5 px-2.5 text-xs font-medium border border-[var(--border-color)] disabled:opacity-40 shrink-0"
+                >
+                  Terapkan
+                </button>
+                {selectedPresetId && (
+                  <button
+                    type="button"
+                    onClick={() => handleDeletePreset(selectedPresetId)}
+                    className="p-1.5 text-[var(--text-muted)] hover:text-[var(--danger-color)] shrink-0"
+                    title="Hapus preset terpilih"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+            ) : (
+              <p className="text-[11px] text-[var(--text-muted)]">
+                Belum ada preset tersimpan. Isi daftar PIC &amp; penandatangan lalu klik{' '}
+                <strong>Simpan sebagai Preset</strong> agar pengisian berikutnya 1 klik.
+              </p>
+            )}
           </section>
 
           {/* Section 2: Tanggal, Lokasi & Para Pihak */}
@@ -3939,6 +4987,7 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
             </div>
 
             {draft.id &&
+              draft.status !== 'VOID' &&
               draft.signers.some((s) => Boolean(s.user_email) && !s.signed_at) && (
                 <button
                   type="button"
@@ -3951,7 +5000,7 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
                   ) : (
                     <Send className="w-3.5 h-3.5" />
                   )}
-                  Kirim Notifikasi Permintaan TTD ke Penandatangan Terdaftar
+                  Kirim Notif Aplikasi &amp; Email TTD ke Penandatangan
                 </button>
               )}
 
@@ -4141,11 +5190,81 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
         {/* RIGHT PANE: LIVE A4 DOCUMENT PREVIEW & PRINT SOURCE */}
         <div
           className={`flex-1 bg-[var(--bg-secondary)] overflow-auto p-4 md:p-6 ba-print-scroll-wrapper ${
-            isDraftCreator && mobilePane === 'form' ? 'hidden lg:block' : 'block'
+            isDraftCreator && !isDraftVoid && mobilePane === 'form' ? 'hidden lg:block' : 'block'
           }`}
         >
+          {/* Void Notice Banner */}
+          {isDraftVoid && (
+            <div className="no-print max-w-[794px] mx-auto mb-3 bg-red-500/10 border border-red-500/35 rounded-lg px-4 py-3 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-start gap-2 min-w-0">
+                <Ban className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+                <div className="text-xs">
+                  <p className="font-bold text-red-600 dark:text-red-400">
+                    Berita Acara ini telah Dibatalkan (VOID)
+                    {draft.voided_by ? ` oleh ${draft.voided_by}` : ''}
+                  </p>
+                  {draft.void_reason && (
+                    <p className="text-[var(--text-primary)] mt-0.5">Alasan: {draft.void_reason}</p>
+                  )}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => duplicateToNewEditor(draft as BeritaAcara)}
+                className="btn-secondary text-xs py-1 px-2.5 border border-[var(--border-color)] inline-flex items-center gap-1 shrink-0"
+              >
+                <Copy className="w-3 h-3" /> Duplikasi Baru
+              </button>
+            </div>
+          )}
+
+          {/* Revision Request Banner for Non-creator Viewers */}
+          {!isDraftCreator && draft.status === 'REVISION_REQUESTED' && (
+            <div className="no-print max-w-[794px] mx-auto mb-3 bg-red-500/10 border border-red-500/35 rounded-lg px-4 py-2.5">
+              <p className="text-xs font-bold text-red-600 dark:text-red-400">
+                Sedang Menunggu Revisi dari Pembuat ({draft.created_by || 'Pembuat BA'})
+              </p>
+              {draft.revision_note && (
+                <p className="text-xs text-[var(--text-primary)] mt-0.5">
+                  Catatan ({draft.revision_requested_by || 'Penandatangan'}): {draft.revision_note}
+                </p>
+              )}
+            </div>
+          )}
+
+          {/* Cross-Module Link Strip in Preview-Only Mode */}
+          {(draft.linked_source_id || draft.linked_klaim_id) && !isDraftCreator && (
+            <div className="no-print max-w-[794px] mx-auto mb-3 bg-[var(--bg-surface)] border border-[var(--border-color)] rounded-lg px-4 py-2 flex flex-wrap items-center gap-3 text-xs">
+              {draft.linked_source_id && draft.linked_source_type && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onNavigateToLinkedSource?.(draft.linked_source_type!, draft.linked_source_id!)
+                  }
+                  className="inline-flex items-center gap-1 text-blue-600 hover:underline font-medium"
+                >
+                  <Link2 className="w-3.5 h-3.5" />
+                  Sumber {draft.linked_source_type.toUpperCase()}:{' '}
+                  {draft.linked_source_display_id || draft.linked_source_label}
+                  <ExternalLink className="w-3 h-3" />
+                </button>
+              )}
+              {draft.linked_klaim_id && (
+                <button
+                  type="button"
+                  onClick={() => onNavigateToLinkedSource?.('klaim', draft.linked_klaim_id!)}
+                  className="inline-flex items-center gap-1 text-blue-600 hover:underline font-medium"
+                >
+                  <Link2 className="w-3.5 h-3.5" />
+                  Tautan Klaim: {draft.linked_klaim_display_id || draft.linked_klaim_id}
+                  <ExternalLink className="w-3 h-3" />
+                </button>
+              )}
+            </div>
+          )}
+
           {/* Non-creator Assigned Signer Banner in Preview-Only Mode */}
-          {!isDraftCreator && myPendingSignersOnDraft.length > 0 && (
+          {!isDraftCreator && !isDraftVoid && myPendingSignersOnDraft.length > 0 && (
             <div className="no-print max-w-[794px] mx-auto mb-3 bg-amber-500/10 border border-amber-500/30 rounded-lg px-4 py-2.5 flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2 min-w-0">
                 <ShieldCheck className="w-4 h-4 text-amber-600 shrink-0" />
@@ -4154,22 +5273,37 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
                   <strong>
                     {myPendingSignersOnDraft.map((s) => s.role_label || 'Penandatangan').join(', ')}
                   </strong>
-                  ). Periksa pratinjau dokumen di bawah lalu klik tanda tangani.
+                  ). Periksa pratinjau dokumen di bawah lalu tanda tangani atau minta revisi.
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={() => handleTriggerSignNow()}
-                disabled={isSigningBa}
-                className="bg-emerald-600 hover:bg-emerald-700 text-white rounded font-medium text-xs py-1.5 px-3 inline-flex items-center gap-1.5 shrink-0 transition-colors"
-              >
-                {isSigningBa ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                ) : (
-                  <ShieldCheck className="w-3.5 h-3.5" />
+              <div className="flex items-center gap-2 shrink-0">
+                {draft.status === 'FINAL' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRevisionNoteInput('');
+                      setRevisionModalOpen(true);
+                    }}
+                    className="px-2.5 py-1.5 rounded font-medium text-xs bg-red-500/10 hover:bg-red-500/20 text-red-600 dark:text-red-400 border border-red-500/30 inline-flex items-center gap-1 transition-colors"
+                  >
+                    <MessageSquareWarning className="w-3.5 h-3.5" />
+                    Minta Revisi
+                  </button>
                 )}
-                Tanda Tangani Sekarang
-              </button>
+                <button
+                  type="button"
+                  onClick={() => handleTriggerSignNow()}
+                  disabled={isSigningBa}
+                  className="bg-emerald-600 hover:bg-emerald-700 text-white rounded font-medium text-xs py-1.5 px-3 inline-flex items-center gap-1.5 transition-colors"
+                >
+                  {isSigningBa ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <ShieldCheck className="w-3.5 h-3.5" />
+                  )}
+                  Tanda Tangani Sekarang
+                </button>
+              </div>
             </div>
           )}
 
@@ -4220,6 +5354,59 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
           >
             <BeritaAcaraDocument data={draft} estimatedNextSequence={estimatedNextSeq} />
           </div>
+
+          {/* Activity Log Panel (Detail BA) */}
+          {draft.id && (
+            <div className="no-print max-w-[794px] mx-auto mt-6 bg-[var(--bg-surface)] border border-[var(--border-color)] rounded-lg p-4 shadow-sm">
+              <div className="flex items-center justify-between border-b border-[var(--border-color)] pb-2.5 mb-3">
+                <h3 className="text-xs font-bold text-[var(--text-primary)] uppercase tracking-wider flex items-center gap-1.5">
+                  <History className="w-4 h-4 text-[var(--accent-color)]" />
+                  Riwayat Aktivitas &amp; Log Tanda Tangan ({baActivities.length})
+                </h3>
+              </div>
+              {loadingActivities ? (
+                <div className="py-4 text-center text-xs text-[var(--text-muted)]">
+                  Memuat riwayat aktivitas...
+                </div>
+              ) : baActivities.length === 0 ? (
+                <div className="py-4 text-center text-xs text-[var(--text-muted)]">
+                  Belum ada aktivitas tercatat untuk Berita Acara ini.
+                </div>
+              ) : (
+                <div className="space-y-3 max-h-72 overflow-y-auto pr-1">
+                  {baActivities.map((act) => (
+                    <div
+                      key={act.id}
+                      className="flex items-start justify-between gap-3 text-xs border-l-2 border-[var(--accent-color)]/50 pl-3 py-0.5"
+                    >
+                      <div className="min-w-0">
+                        <p className="text-[var(--text-primary)]">
+                          <span className="font-bold">{act.user}</span>{' '}
+                          <span className="text-[var(--text-secondary)]">{act.action}</span>
+                        </p>
+                        {act.details && (
+                          <p className="text-[11px] text-[var(--text-muted)] mt-0.5 break-words">
+                            {act.details}
+                          </p>
+                        )}
+                      </div>
+                      <span className="text-[11px] text-[var(--text-muted)] whitespace-nowrap shrink-0">
+                        {act.created_at
+                          ? new Date(act.created_at).toLocaleString('id-ID', {
+                              day: 'numeric',
+                              month: 'short',
+                              year: 'numeric',
+                              hour: '2-digit',
+                              minute: '2-digit',
+                            })
+                          : '-'}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
         </div>
       </div>
 
@@ -4502,6 +5689,22 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
               </p>
             )}
 
+            {saveConfirmModal.targetStatus === 'FINAL' &&
+              draft.signers.some((s) => Boolean(s.user_email)) && (
+                <label className="flex items-start gap-2.5 p-2.5 rounded-lg border border-[var(--border-color)] bg-[var(--bg-body)] cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={sendEmailOnSave}
+                    onChange={(e) => setSendEmailOnSave(e.target.checked)}
+                    className="mt-0.5 rounded border-[var(--border-color)] accent-[var(--accent-color)]"
+                  />
+                  <span className="text-xs text-[var(--text-primary)] leading-snug">
+                    Kirim notifikasi permintaan TTD juga via <strong>Email</strong> ke penandatangan
+                    terdaftar
+                  </span>
+                </label>
+              )}
+
             <div className="flex justify-end gap-2 pt-2 border-t border-[var(--border-color)]">
               <button
                 type="button"
@@ -4515,8 +5718,9 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
                 type="button"
                 onClick={async () => {
                   const { targetStatus, signedSigners } = saveConfirmModal;
+                  const useEmail = sendEmailOnSave;
                   setSaveConfirmModal(null);
-                  await executeSaveBa(targetStatus, signedSigners.length > 0);
+                  await executeSaveBa(targetStatus, signedSigners.length > 0, useEmail);
                 }}
                 disabled={isSaving}
                 className={`${
@@ -4538,6 +5742,186 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
               </button>
             </div>
           </div>
+        </div>
+      )}
+
+      {/* Modal Simpan Preset BA */}
+      {savePresetModalOpen && (
+        <div className="no-print fixed inset-0 z-[220] flex items-center justify-center bg-black/55 p-4">
+          <form
+            onSubmit={handleSaveAsPreset}
+            className="bg-[var(--bg-surface)] border border-[var(--border-color)] rounded-xl max-w-md w-full p-5 shadow-2xl space-y-4"
+          >
+            <div className="flex items-center justify-between border-b border-[var(--border-color)] pb-2.5">
+              <div className="flex items-center gap-2">
+                <BookmarkPlus className="w-4 h-4 text-[var(--accent-color)]" />
+                <h3 className="text-base font-bold text-[var(--text-primary)]">
+                  Simpan Preset PIC &amp; Penandatangan
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSavePresetModalOpen(false)}
+                className="p-1 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="space-y-2">
+              <label className="block text-xs font-medium text-[var(--text-secondary)]">
+                Nama Preset
+              </label>
+              <input
+                type="text"
+                autoFocus
+                value={presetNameInput}
+                onChange={(e) => setPresetNameInput(e.target.value)}
+                placeholder="Misal: Monthly Stock Take — BKS Medan"
+                className="input-field py-1.5 text-sm"
+              />
+              <p className="text-[11px] text-[var(--text-muted)]">
+                Menyimpan daftar Para Pihak SIRCLO, Pihak Eksternal, daftar Penandatangan ({draft.signers.length} orang), serta pengaturan ukuran/letak TTD saat ini.
+              </p>
+            </div>
+            <div className="flex justify-end gap-2 pt-2 border-t border-[var(--border-color)]">
+              <button
+                type="button"
+                onClick={() => setSavePresetModalOpen(false)}
+                disabled={isSavingPreset}
+                className="btn-secondary text-xs py-1.5 px-3"
+              >
+                Batal
+              </button>
+              <button
+                type="submit"
+                disabled={isSavingPreset}
+                className="btn-primary text-xs py-1.5 px-4 inline-flex items-center gap-1.5"
+              >
+                {isSavingPreset && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                Simpan Preset
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Modal Minta Revisi oleh Penandatangan */}
+      {revisionModalOpen && (
+        <div className="no-print fixed inset-0 z-[220] flex items-center justify-center bg-black/55 p-4">
+          <form
+            onSubmit={handleSubmitRevisionRequest}
+            className="bg-[var(--bg-surface)] border border-[var(--border-color)] rounded-xl max-w-md w-full p-5 shadow-2xl space-y-4"
+          >
+            <div className="flex items-center justify-between border-b border-[var(--border-color)] pb-2.5">
+              <div className="flex items-center gap-2">
+                <MessageSquareWarning className="w-5 h-5 text-red-500" />
+                <h3 className="text-base font-bold text-[var(--text-primary)]">
+                  Minta Revisi Berita Acara
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setRevisionModalOpen(false)}
+                className="p-1 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="space-y-2">
+              <p className="text-xs text-[var(--text-secondary)]">
+                Dokumen <strong className="font-mono text-[var(--text-primary)]">{draft.ba_number}</strong> akan ditandai sebagai <strong>Perlu Revisi</strong> dan pembuat BA akan menerima notifikasi beserta catatan Anda.
+              </p>
+              <label className="block text-xs font-medium text-[var(--text-secondary)]">
+                Catatan / Bagian yang Perlu Direvisi
+              </label>
+              <textarea
+                rows={3}
+                autoFocus
+                value={revisionNoteInput}
+                onChange={(e) => setRevisionNoteInput(e.target.value)}
+                placeholder="Misal: Angka selisih pada tabel summary baris Total masih kurang sesuai dengan BTB..."
+                className="input-field py-1.5 text-sm"
+              />
+            </div>
+            <div className="flex justify-end gap-2 pt-2 border-t border-[var(--border-color)]">
+              <button
+                type="button"
+                onClick={() => setRevisionModalOpen(false)}
+                disabled={isSubmittingRevision}
+                className="btn-secondary text-xs py-1.5 px-3"
+              >
+                Batal
+              </button>
+              <button
+                type="submit"
+                disabled={isSubmittingRevision}
+                className="bg-red-600 hover:bg-red-700 text-white rounded font-medium text-xs py-1.5 px-4 inline-flex items-center gap-1.5"
+              >
+                {isSubmittingRevision && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                Kirim Permintaan Revisi
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Modal Konfirmasi Void / Batalkan BA */}
+      {voidModalOpen && (
+        <div className="no-print fixed inset-0 z-[220] flex items-center justify-center bg-black/55 p-4">
+          <form
+            onSubmit={handleConfirmVoidBa}
+            className="bg-[var(--bg-surface)] border border-[var(--border-color)] rounded-xl max-w-md w-full p-5 shadow-2xl space-y-4"
+          >
+            <div className="flex items-center justify-between border-b border-[var(--border-color)] pb-2.5">
+              <div className="flex items-center gap-2">
+                <Ban className="w-5 h-5 text-red-500" />
+                <h3 className="text-base font-bold text-[var(--text-primary)]">
+                  Batalkan (Void) Berita Acara
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setVoidModalOpen(false)}
+                className="p-1 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="space-y-2">
+              <p className="text-xs text-[var(--text-secondary)]">
+                Dokumen <strong className="font-mono text-[var(--text-primary)]">{draft.ba_number}</strong> akan diberi stempel <strong>VOID / DIBATALKAN</strong> (tetap tersimpan di riwayat untuk audit penomoran dan tidak dapat diubah lagi). Penandatangan terdaftar akan diberi pemberitahuan pembatalan.
+              </p>
+              <label className="block text-xs font-medium text-[var(--text-secondary)]">
+                Alasan Pembatalan (Wajib)
+              </label>
+              <textarea
+                rows={2}
+                autoFocus
+                value={voidReasonInput}
+                onChange={(e) => setVoidReasonInput(e.target.value)}
+                placeholder="Misal: Salah periode/entitas, digantikan dengan nomor BA baru"
+                className="input-field py-1.5 text-sm"
+              />
+            </div>
+            <div className="flex justify-end gap-2 pt-2 border-t border-[var(--border-color)]">
+              <button
+                type="button"
+                onClick={() => setVoidModalOpen(false)}
+                disabled={isVoidingBa}
+                className="btn-secondary text-xs py-1.5 px-3"
+              >
+                Batal
+              </button>
+              <button
+                type="submit"
+                disabled={isVoidingBa}
+                className="bg-red-600 hover:bg-red-700 text-white rounded font-medium text-xs py-1.5 px-4 inline-flex items-center gap-1.5"
+              >
+                {isVoidingBa ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Ban className="w-3.5 h-3.5" />}
+                Ya, Tandai Void
+              </button>
+            </div>
+          </form>
         </div>
       )}
 

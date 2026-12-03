@@ -13,11 +13,22 @@ interface BeritaAcaraDocumentProps {
   estimatedNextSequence?: number;
 }
 
+const BASE_URL = (import.meta.env.BASE_URL || '/').replace(/\/?$/, '/');
+const SIRCLO_LOGO_SRC = `${BASE_URL}assets/aistudio/SIRCLO_Logo_d5e210d7.png`;
+const SIRCLO_LOGO_FALLBACK_SRC = '/assets/aistudio/SIRCLO_Logo_d5e210d7.png';
+
 const SircloDocumentLogo = () => (
   <img
-    src="/assets/aistudio/SIRCLO_Logo_d5e210d7.png"
+    src={SIRCLO_LOGO_SRC}
     alt="SIRCLO Logo"
     className="h-9 w-auto object-contain select-none"
+    onError={(e) => {
+      const img = e.currentTarget;
+      if (!img.dataset.fallbackTried && img.getAttribute('src') !== SIRCLO_LOGO_FALLBACK_SRC) {
+        img.dataset.fallbackTried = '1';
+        img.src = SIRCLO_LOGO_FALLBACK_SRC;
+      }
+    }}
   />
 );
 

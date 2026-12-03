@@ -45,17 +45,22 @@ async function loadImageForPdf(src: string): Promise<LoadedImageInfo | null> {
       };
     }
 
+    const maxDim = 1600;
+    const scale = Math.min(1, maxDim / Math.max(width, height));
+    const targetWidth = Math.max(1, Math.round(width * scale));
+    const targetHeight = Math.max(1, Math.round(height * scale));
+
     const canvas = document.createElement('canvas');
-    canvas.width = width;
-    canvas.height = height;
+    canvas.width = targetWidth;
+    canvas.height = targetHeight;
     const ctx = canvas.getContext('2d');
     if (!ctx) return null;
-    ctx.drawImage(img, 0, 0, width, height);
+    ctx.drawImage(img, 0, 0, targetWidth, targetHeight);
     return {
       dataUrl: canvas.toDataURL('image/png'),
       format: 'PNG',
-      width,
-      height,
+      width: targetWidth,
+      height: targetHeight,
     };
   } catch (err) {
     console.warn('Skipping PDF image due to load error:', err);
@@ -244,7 +249,10 @@ export async function exportBeritaAcaraToPdf(
   let y = marginTop;
 
   // 1. SIRCLO PNG Logo
-  const logoImg = await loadImageForPdf('/assets/aistudio/SIRCLO_Logo_d5e210d7.png');
+  const baseUrl = (import.meta.env.BASE_URL || '/').replace(/\/?$/, '/');
+  const logoImg =
+    (await loadImageForPdf(`${baseUrl}assets/aistudio/SIRCLO_Logo_d5e210d7.png`)) ||
+    (await loadImageForPdf('/assets/aistudio/SIRCLO_Logo_d5e210d7.png'));
   if (logoImg) {
     const logoHeight = 9.5;
     const logoWidth = Math.min(55, logoHeight * (logoImg.width / logoImg.height));

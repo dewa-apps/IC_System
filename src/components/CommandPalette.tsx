@@ -43,6 +43,7 @@ export default function CommandPalette({ isOpen, onClose, onNavigate }: CommandP
     { id: 'data-list-jadwal', name: 'Data List Jadwal', icon: CalendarDays },
     { id: 'data-list-klaim', name: 'Data List Klaim', icon: Hash },
     { id: 'data-list-warehouse', name: 'Data List Warehouse', icon: List },
+    { id: 'berita-acara', name: 'Berita Acara', icon: FileText },
     { id: 'embeds', name: 'Dashboards', icon: LayoutDashboard },
     { id: 'reports', name: 'Reports', icon: FileText },
     { id: 'audit', name: 'Audit Log', icon: History },

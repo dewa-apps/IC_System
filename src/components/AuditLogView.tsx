@@ -1,6 +1,6 @@
 import React, { useState, useMemo } from 'react';
 import { RefreshCcw, User, PlusCircle, Pencil, Trash2, Info, Hash, Filter } from 'lucide-react';
-import { ActivityLog, Task, DataListKlaim, DataListJadwal, DataListLink } from '../types';
+import { ActivityLog, Task, DataListKlaim, DataListJadwal, DataListLink, BeritaAcara } from '../types';
 
 interface AuditLogViewProps {
   logs: ActivityLog[];
@@ -8,16 +8,18 @@ interface AuditLogViewProps {
   dataKlaim?: DataListKlaim[];
   dataJadwal?: DataListJadwal[];
   dataLinks?: DataListLink[];
+  dataBeritaAcara?: BeritaAcara[];
   loading?: boolean;
 }
 
-export default function AuditLogView({ logs, tasks, dataKlaim = [], dataJadwal = [], dataLinks = [], loading = false }: AuditLogViewProps) {
+export default function AuditLogView({ logs, tasks, dataKlaim = [], dataJadwal = [], dataLinks = [], dataBeritaAcara = [], loading = false }: AuditLogViewProps) {
   const [filterType, setFilterType] = useState<string>('All');
   
   const getLogCategory = (log: ActivityLog) => {
     const action = log.action.toLowerCase();
     const taskIdStr = log.task_id?.toString() || '';
     
+    if (action.includes('berita acara') || dataBeritaAcara.some(b => b.id.toString() === taskIdStr)) return 'Berita Acara';
     if (action.includes('klaim') || dataKlaim.some(k => k.id.toString() === taskIdStr)) return 'Klaim';
     if (action.includes('jadwal') || dataJadwal.some(j => j.id.toString() === taskIdStr)) return 'Jadwal';
     if (action.includes('warehouse') || action.includes('wh')) return 'Warehouse';
@@ -29,7 +31,7 @@ export default function AuditLogView({ logs, tasks, dataKlaim = [], dataJadwal =
   const filteredLogs = useMemo(() => {
     if (filterType === 'All') return logs;
     return logs.filter(log => getLogCategory(log) === filterType);
-  }, [logs, filterType, dataKlaim, dataJadwal, dataLinks]);
+  }, [logs, filterType, dataKlaim, dataJadwal, dataLinks, dataBeritaAcara]);
 
   const getLogStyle = (action: string) => {
     const normalized = action.toLowerCase();
@@ -65,6 +67,10 @@ export default function AuditLogView({ logs, tasks, dataKlaim = [], dataJadwal =
     if (!taskId) return null;
     const taskIdStr = taskId.toString();
 
+    if (action.includes('Berita Acara') || dataBeritaAcara.some(b => b.id.toString() === taskIdStr)) {
+      const ba = dataBeritaAcara.find(b => b.id.toString() === taskIdStr);
+      return ba?.ba_number ? ba.ba_number : `BA-${taskId}`;
+    }
     if (action.includes('Klaim') || dataKlaim.some(k => k.id.toString() === taskIdStr)) {
       const klaim = dataKlaim.find(k => k.id.toString() === taskIdStr);
       return klaim?.display_id ? klaim.display_id : `KL-${taskId}`;
@@ -102,6 +108,7 @@ export default function AuditLogView({ logs, tasks, dataKlaim = [], dataJadwal =
                 <option value="Jadwal">Jadwal</option>
                 <option value="Klaim">Klaim</option>
                 <option value="Warehouse">Warehouse</option>
+                <option value="Berita Acara">Berita Acara</option>
               </select>
               <Filter className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-[var(--text-muted)] pointer-events-none" />
             </div>

@@ -195,5 +195,92 @@ service cloud.firestore {
       allow update: if isAdmin() && isValidUser(request.resource.data);
       allow delete: if isAdmin();
     }
+
+    function isValidBeritaAcara(data) {
+      return hasRequiredFields([
+               'ba_number',
+               'sequence_number',
+               'process_name',
+               'subject_name',
+               'subject_code',
+               'external_party_type',
+               'external_party_name',
+               'external_party_code',
+               'period_month',
+               'period_year',
+               'status',
+               'authorId',
+               'created_at',
+               'updated_at'
+             ]) &&
+             validStringLength('ba_number', 1, 120) &&
+             data.sequence_number is number &&
+             data.sequence_number >= 0 &&
+             validStringLength('process_name', 1, 100) &&
+             validStringLength('subject_name', 1, 120) &&
+             validStringLength('subject_code', 1, 20) &&
+             validStringLength('external_party_type', 1, 50) &&
+             validStringLength('external_party_name', 1, 120) &&
+             validStringLength('external_party_code', 1, 30) &&
+             data.period_month is number &&
+             data.period_month >= 1 &&
+             data.period_month <= 12 &&
+             data.period_year is number &&
+             data.period_year >= 2020 &&
+             data.period_year <= 2100 &&
+             data.status in ['DRAFT', 'FINAL'] &&
+             validStringLength('authorId', 1, 128) &&
+             (!('email_subject' in data) || (data.email_subject is string && data.email_subject.size() <= 250)) &&
+             (!('signers' in data) || (data.signers is list && data.signers.size() <= 30)) &&
+             (!('summary_tables' in data) || (data.summary_tables is list && data.summary_tables.size() <= 20)) &&
+             (!('attachment_tables' in data) || (data.attachment_tables is list && data.attachment_tables.size() <= 20)) &&
+             data.created_at is timestamp &&
+             data.updated_at is timestamp;
+    }
+
+    match /berita_acara/{baId} {
+      allow read: if isAuthenticated();
+      allow create: if isAuthenticated() &&
+                       isValidBeritaAcara(request.resource.data) &&
+                       request.resource.data.authorId == request.auth.uid &&
+                       request.resource.data.created_at == request.time &&
+                       request.resource.data.updated_at == request.time;
+      allow update: if isAuthenticated() &&
+                       isValidBeritaAcara(request.resource.data) &&
+                       (
+                         (
+                           resource.data.authorId == request.auth.uid &&
+                           request.resource.data.authorId == resource.data.authorId &&
+                           request.resource.data.created_at == resource.data.created_at
+                         ) ||
+                         (
+                           request.resource.data.diff(resource.data).affectedKeys().hasOnly(['signers', 'updated_at']) &&
+                           request.resource.data.authorId == resource.data.authorId &&
+                           request.resource.data.created_at == resource.data.created_at
+                         )
+                       ) &&
+                       request.resource.data.updated_at == request.time;
+      allow delete: if isAuthenticated() &&
+                       resource.data.authorId == request.auth.uid;
+    }
+
+    function isValidUserSignature(data) {
+      return hasRequiredFields(['uid', 'email', 'user_name', 'signature_image', 'updated_at']) &&
+             data.keys().hasOnly(['uid', 'email', 'user_name', 'signature_image', 'updated_at']) &&
+             data.uid is string && data.uid == request.auth.uid &&
+             data.email is string && data.email.size() <= 200 &&
+             data.user_name is string && data.user_name.size() <= 150 &&
+             data.signature_image is string && data.signature_image.size() > 0 && data.signature_image.size() <= 300000 &&
+             data.updated_at is timestamp;
+    }
+
+    match /user_signatures/{userId} {
+      allow get: if isOwner(userId);
+      allow list: if false;
+      allow create, update: if isOwner(userId) &&
+                               isValidUserSignature(request.resource.data) &&
+                               request.resource.data.updated_at == request.time;
+      allow delete: if isOwner(userId);
+    }
   }
 }

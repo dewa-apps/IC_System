@@ -174,6 +174,63 @@
         }
       },
       "required": ["category", "link_name", "link_url", "created_at", "updated_at"]
+    },
+    "BeritaAcara": {
+      "title": "BeritaAcara",
+      "description": "Dokumen resmi Berita Acara rekonsiliasi dan operasional.",
+      "type": "object",
+      "properties": {
+        "ba_number": { "type": "string", "maxLength": 120 },
+        "sequence_number": { "type": "number" },
+        "process_name": { "type": "string", "maxLength": 100 },
+        "subject_name": { "type": "string", "maxLength": 120 },
+        "subject_code": { "type": "string", "maxLength": 20 },
+        "external_party_type": { "type": "string", "maxLength": 50 },
+        "external_party_name": { "type": "string", "maxLength": 120 },
+        "external_party_code": { "type": "string", "maxLength": 30 },
+        "period_month": { "type": "number" },
+        "period_year": { "type": "number" },
+        "period_label": { "type": "string", "maxLength": 40 },
+        "ba_date": { "type": "string", "maxLength": 30 },
+        "location": { "type": "string", "maxLength": 80 },
+        "reconciliation_start_date": { "type": "string", "maxLength": 30 },
+        "reconciliation_end_date": { "type": "string", "maxLength": 30 },
+        "email_subject": { "type": "string", "maxLength": 250 },
+        "status": { "type": "string", "enum": ["DRAFT", "FINAL"] },
+        "authorId": { "type": "string", "maxLength": 128 },
+        "created_by": { "type": "string", "maxLength": 120 },
+        "created_at": { "type": "string", "format": "date-time" },
+        "updated_at": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "ba_number",
+        "sequence_number",
+        "process_name",
+        "subject_name",
+        "subject_code",
+        "external_party_type",
+        "external_party_name",
+        "external_party_code",
+        "period_month",
+        "period_year",
+        "status",
+        "authorId",
+        "created_at",
+        "updated_at"
+      ]
+    },
+    "UserSignature": {
+      "title": "UserSignature",
+      "description": "Saved personal digital signature for a registered user.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "email": { "type": "string", "maxLength": 200 },
+        "user_name": { "type": "string", "maxLength": 150 },
+        "signature_image": { "type": "string", "maxLength": 300000 },
+        "updated_at": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "user_name", "signature_image", "updated_at"]
     }
   },
   "firestore": {
@@ -200,6 +257,18 @@
         "$ref": "#/entities/DataListLink"
       },
       "description": "Stores all data list links."
+    },
+    "/berita_acara/{baId}": {
+      "schema": {
+        "$ref": "#/entities/BeritaAcara"
+      },
+      "description": "Stores Berita Acara documents and metadata."
+    },
+    "/user_signatures/{userId}": {
+      "schema": {
+        "$ref": "#/entities/UserSignature"
+      },
+      "description": "Stores saved personal digital signatures keyed by Firebase user UID."
     }
   }
 }

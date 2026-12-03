@@ -70,11 +70,12 @@ import {
   useSortable
 } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
-import { Task, TaskStatus, TaskPriority, Comment, Attachment, SubTask, Template, ActivityLog, TaskLink, LinkType, User as AppUser, DataListLink, DataListJadwal, DataListKlaim, BackupConfig } from './types';
+import { Task, TaskStatus, TaskPriority, Comment, Attachment, SubTask, Template, ActivityLog, TaskLink, LinkType, User as AppUser, DataListLink, DataListJadwal, DataListKlaim, BackupConfig, BeritaAcara, BeritaAcaraDropdownOption } from './types';
 import DataListLinkView, { DataListLinkViewRef } from './components/DataListLinkView';
 import DataListJadwalView, { DataListJadwalViewRef } from './components/DataListJadwalView';
 import DataListKlaimView, { DataListKlaimViewRef } from './components/DataListKlaimView';
 import DataListWarehouseView, { DataListWarehouseViewRef } from './components/DataListWarehouseView';
+import BeritaAcaraView, { BeritaAcaraViewRef } from './components/BeritaAcaraView';
 import ReportsView from './components/ReportsView';
 import SettingsView from './components/SettingsView';
 import AuditLogView from './components/AuditLogView';
@@ -87,6 +88,7 @@ import CommandPalette from './components/CommandPalette';
 import EmbedView from './components/EmbedView';
 import ReplyAllEmailModal from './components/ReplyAllEmailModal';
 import { hasTaskEmailMetadata } from './utils/emailReply';
+import { handleFirestoreError, OperationType } from './utils/firestoreError';
 import Papa from 'papaparse';
 
 // Helper to strip HTML tags for line-clamp preview
@@ -1136,6 +1138,9 @@ export default function App() {
   const [dataLinks, setDataLinks] = useState<DataListLink[]>([]);
   const [dataJadwal, setDataJadwal] = useState<DataListJadwal[]>([]);
   const [dataKlaim, setDataKlaim] = useState<DataListKlaim[]>([]);
+  const [dataBeritaAcara, setDataBeritaAcara] = useState<BeritaAcara[]>([]);
+  const [myDigitalSignature, setMyDigitalSignature] = useState<string | null>(null);
+  const [pendingOpenBaId, setPendingOpenBaId] = useState<string | null>(null);
   const [dataWarehouse, setDataWarehouse] = useState<any[]>([]);
   const [isWarehouseDataLoaded, setIsWarehouseDataLoaded] = useState(false);
   const [metadataOptions, setMetadataOptions] = useState({
@@ -1152,7 +1157,10 @@ export default function App() {
     claim_type: [] as string[],
     wh_name_klaim: [] as string[],
     partner_klaim: [] as string[],
-    subsidiary: [] as string[]
+    subsidiary: [] as string[],
+    ba_processes: [] as string[],
+    ba_subjects: [] as BeritaAcaraDropdownOption[],
+    ba_external_parties: [] as BeritaAcaraDropdownOption[]
   });
   const [isUploading, setIsUploading] = useState(false);
   const [isDeletingAttachment, setIsDeletingAttachment] = useState<string | number | null>(null);
@@ -1444,6 +1452,7 @@ export default function App() {
   const dataListLinkRef = React.useRef<DataListLinkViewRef>(null);
   const dataListJadwalRef = React.useRef<DataListJadwalViewRef>(null);
   const dataListKlaimRef = React.useRef<DataListKlaimViewRef>(null);
+  const beritaAcaraRef = React.useRef<BeritaAcaraViewRef>(null);
   const processedJadwalRef = React.useRef<Set<string>>(new Set());
 
   const sensors = useSensors(
@@ -1885,6 +1894,8 @@ export default function App() {
           let dedupKey = '';
           if (notif.jadwal_id) {
             dedupKey = `jadwal_${notif.jadwal_id}_${notif.recipient}`;
+          } else if (notif.ba_id) {
+            dedupKey = `ba_${notif.ba_id}_${notif.type}_${notif.recipient}`;
           } else if (notif.task_display_id) {
             dedupKey = `task_${notif.task_display_id}_${notif.type}_${notif.recipient}`;
           } else {
@@ -1928,6 +1939,24 @@ export default function App() {
       return () => unsubscribe();
     }
   }, [myNameInDb]);
+
+  useEffect(() => {
+    if (!currentUser?.uid) {
+      setMyDigitalSignature(null);
+      return;
+    }
+    const sigRef = doc(db, 'user_signatures', currentUser.uid);
+    const unsubscribe = onSnapshot(
+      sigRef,
+      (snap) => {
+        setMyDigitalSignature(snap.exists() ? (snap.data()?.signature_image || null) : null);
+      },
+      (err) => {
+        console.warn('Failed to listen user signature:', err);
+      }
+    );
+    return () => unsubscribe();
+  }, [currentUser?.uid]);
 
 
   // Check for upcoming jadwal (H-1) and notify all users
@@ -2193,7 +2222,10 @@ export default function App() {
           claim_type: data.claim_type || [],
           wh_name_klaim: data.wh_name_klaim || [],
           partner_klaim: data.partner_klaim || [],
-          subsidiary: data.subsidiary || []
+          subsidiary: data.subsidiary || [],
+          ba_processes: data.ba_processes || [],
+          ba_subjects: data.ba_subjects || [],
+          ba_external_parties: data.ba_external_parties || []
         });
       }
     });
@@ -2217,12 +2249,25 @@ export default function App() {
       setDataKlaim(klaim);
     });
 
+    const beritaAcaraQuery = query(collection(db, 'berita_acara'), orderBy('updated_at', 'desc'));
+    const unsubscribeBeritaAcara = onSnapshot(
+      beritaAcaraQuery,
+      (snapshot) => {
+        const list = snapshot.docs.map(formatDoc) as BeritaAcara[];
+        setDataBeritaAcara(list);
+      },
+      (error) => {
+        handleFirestoreError(error, OperationType.LIST, 'berita_acara');
+      }
+    );
+
     return () => {
       unsubscribeMeta();
       unsubscribeTemplates();
       unsubscribeDataLinks();
       unsubscribeDataJadwal();
       unsubscribeDataKlaim();
+      unsubscribeBeritaAcara();
     };
   }, [currentUser]);
 
@@ -2935,7 +2980,7 @@ export default function App() {
   }
 
   return (
-    <div className="h-screen overflow-hidden flex bg-[var(--bg-primary)] text-[var(--text-primary)] transition-colors duration-200">
+    <div className="h-screen overflow-hidden flex bg-[var(--bg-primary)] text-[var(--text-primary)] transition-colors duration-200 print:block print:h-auto print:overflow-visible">
       {/* Mobile Overlay */}
       <AnimatePresence>
         {isSidebarVisible && (
@@ -2951,7 +2996,7 @@ export default function App() {
 
       {/* Sidebar */}
       <aside 
-        className={`bg-[var(--bg-sidebar)] text-[var(--text-sidebar)] transition-all duration-300 flex flex-col fixed lg:sticky top-0 h-screen z-50 shrink-0 border-r border-[var(--border-color)] ${
+        className={`no-print bg-[var(--bg-sidebar)] text-[var(--text-sidebar)] transition-all duration-300 flex flex-col fixed lg:sticky top-0 h-screen z-50 shrink-0 border-r border-[var(--border-color)] ${
           isSidebarVisible 
             ? (isSidebarCollapsed ? 'w-16' : 'w-64') 
             : 'w-0 opacity-0 pointer-events-none'
@@ -3000,6 +3045,14 @@ export default function App() {
               ]}
             />
             <SidebarItem 
+              icon={<BarChart3 className="w-5 h-5" />} 
+              label="Reports" 
+              active={currentView === 'reports'}
+              collapsed={isSidebarCollapsed} 
+              visible={isSidebarVisible}
+              onClick={() => setCurrentView('reports')}
+            />
+            <SidebarItem 
               icon={<LayoutDashboard className="w-5 h-5" />} 
               label="Dashboards" 
               active={currentView === 'embeds'}
@@ -3008,12 +3061,12 @@ export default function App() {
               onClick={() => setCurrentView('embeds')}
             />
             <SidebarItem 
-              icon={<BarChart3 className="w-5 h-5" />} 
-              label="Reports" 
-              active={currentView === 'reports'}
+              icon={<FileText className="w-5 h-5" />} 
+              label="Berita Acara" 
+              active={currentView === 'berita-acara'}
               collapsed={isSidebarCollapsed} 
               visible={isSidebarVisible}
-              onClick={() => setCurrentView('reports')}
+              onClick={() => setCurrentView('berita-acara')}
             />
             {currentUserRole === 'admin' && (
               <SidebarItem 
@@ -3064,9 +3117,9 @@ export default function App() {
     </aside>
 
       {/* Main Content Area */}
-      <div className="flex-1 flex flex-col min-w-0 overflow-hidden">
+      <div className="flex-1 flex flex-col min-w-0 overflow-hidden print:block print:overflow-visible">
         {/* Header */}
-        <header className="bg-[var(--bg-surface)] border-b border-[var(--border-color)] flex flex-col sticky top-0 z-40 shrink-0 transition-colors duration-200">
+        <header className="no-print bg-[var(--bg-surface)] border-b border-[var(--border-color)] flex flex-col sticky top-0 z-40 shrink-0 transition-colors duration-200">
           {/* Top Row: Title, Search, Actions */}
           <div className="px-4 md:px-6 py-3 flex items-center justify-between gap-4">
             <div className="flex items-center gap-4 shrink-0">
@@ -3082,6 +3135,7 @@ export default function App() {
                   : currentView === 'reports' ? 'Reports' 
                   : currentView === 'embeds' ? 'Dashboards'
                   : currentView === 'audit' ? 'Audit Log' 
+                  : currentView === 'berita-acara' ? 'Berita Acara'
                   : currentView === 'data-list-link' ? 'Data List Link'
                   : currentView === 'data-list-jadwal' ? 'Data List Jadwal'
                   : currentView === 'data-list-klaim' ? 'Data List Klaim'
@@ -3091,12 +3145,12 @@ export default function App() {
             </div>
             
             <div className="flex items-center gap-2 md:gap-4 flex-1 justify-end">
-              {['tasks', 'data-list-link', 'data-list-jadwal', 'data-list-klaim', 'data-list-warehouse'].includes(currentView) && (
+              {['tasks', 'data-list-link', 'data-list-jadwal', 'data-list-klaim', 'data-list-warehouse', 'berita-acara'].includes(currentView) && (
                 <div className="relative hidden md:block max-w-md w-full ml-4">
                   <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-[var(--text-secondary)]" />
                   <input 
                     type="text" 
-                    placeholder={currentView === 'data-list-jadwal' ? 'Search jadwal...' : currentView === 'data-list-link' ? 'Search links...' : currentView === 'data-list-klaim' ? 'Search klaim...' : currentView === 'data-list-warehouse' ? 'Search warehouse...' : 'Search tasks...'}
+                    placeholder={currentView === 'data-list-jadwal' ? 'Search jadwal...' : currentView === 'data-list-link' ? 'Search links...' : currentView === 'data-list-klaim' ? 'Search klaim...' : currentView === 'data-list-warehouse' ? 'Search warehouse...' : currentView === 'berita-acara' ? 'Cari Berita Acara...' : 'Search tasks...'}
                     className="pl-10 pr-4 py-2 bg-[var(--bg-secondary)] border border-[var(--border-color)] rounded-md text-sm focus:outline-none focus:ring-2 focus:ring-[var(--border-focus)] w-full text-[var(--text-primary)] transition-all"
                     value={searchQuery}
                     onChange={(e) => setSearchQuery(e.target.value)}
@@ -3228,6 +3282,9 @@ export default function App() {
                                       }, 60);
                                     }
                                   }
+                                } else if (notif.ba_id) {
+                                  setCurrentView('berita-acara');
+                                  setPendingOpenBaId(String(notif.ba_id));
                                 }
                               }}
                             >
@@ -3311,6 +3368,15 @@ export default function App() {
                   >
                     <Plus className="w-4 h-4" />
                     <span className="hidden sm:inline">Add Klaim</span>
+                  </button>
+                )}
+                {currentView === 'berita-acara' && (
+                  <button 
+                    onClick={() => beritaAcaraRef.current?.openAddModal()}
+                    className="btn-primary px-3 py-2 md:px-4 rounded-md text-sm font-medium flex items-center gap-2 transition-colors ml-1"
+                  >
+                    <Plus className="w-4 h-4" />
+                    <span className="hidden sm:inline">Buat BA</span>
                   </button>
                 )}
               </div>
@@ -3664,6 +3730,8 @@ export default function App() {
           <SettingsView 
             users={users} 
             currentUserRole={currentUserRole} 
+            currentUserName={myNameInDb || currentUserName}
+            myDigitalSignature={myDigitalSignature}
             onUsersChange={fetchUsers} 
             theme={theme}
             setTheme={setTheme}
@@ -3674,11 +3742,29 @@ export default function App() {
           />
         ) : currentView === 'embeds' ? (
           <EmbedView currentUser={currentUser} />
+        ) : currentView === 'berita-acara' ? (
+          <BeritaAcaraView
+            ref={beritaAcaraRef}
+            baList={dataBeritaAcara}
+            users={users}
+            baProcessOptions={metadataOptions.ba_processes}
+            baSubjectOptions={metadataOptions.ba_subjects}
+            baExternalPartyOptions={metadataOptions.ba_external_parties}
+            currentUserName={myNameInDb || currentUserName}
+            currentUserEmail={currentUser?.email || ''}
+            currentUserUid={currentUser?.uid || ''}
+            currentUserRole={currentUserRole}
+            myDigitalSignature={myDigitalSignature}
+            openBaIdRequest={pendingOpenBaId}
+            onClearOpenBaIdRequest={() => setPendingOpenBaId(null)}
+            searchQuery={searchQuery}
+            onClearSearch={() => setSearchQuery('')}
+          />
         ) : currentView === 'reports' ? (
           <ReportsView tasks={tasks} />
         ) : currentView === 'audit' ? (
           currentUserRole === 'admin' ? (
-            <AuditLogView logs={systemLogs} tasks={tasks} dataKlaim={dataKlaim} dataJadwal={dataJadwal} dataLinks={dataLinks} />
+            <AuditLogView logs={systemLogs} tasks={tasks} dataKlaim={dataKlaim} dataJadwal={dataJadwal} dataLinks={dataLinks} dataBeritaAcara={dataBeritaAcara} />
           ) : (
             <div className="flex-1 flex items-center justify-center bg-[var(--bg-body)]">
               <div className="text-center">
@@ -3877,16 +3963,18 @@ export default function App() {
         )}
         
         {currentUser && currentUser.email && (
-          <FloatingWidgetMenu
-            chatProps={{
-              tasks,
-              dataJadwal,
-              dataKlaim,
-              dataLinks,
-              dataWarehouse,
-              currentUser: currentUser.email
-            }}
-          />
+          <div className="no-print">
+            <FloatingWidgetMenu
+              chatProps={{
+                tasks,
+                dataJadwal,
+                dataKlaim,
+                dataLinks,
+                dataWarehouse,
+                currentUser: currentUser.email
+              }}
+            />
+          </div>
         )}
       </div>
 

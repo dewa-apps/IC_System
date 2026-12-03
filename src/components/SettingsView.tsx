@@ -1,14 +1,17 @@
 import React, { useState } from 'react';
 import { auth, db } from '../firebase';
 import { collection, getDocs, deleteDoc, doc } from 'firebase/firestore';
-import { User, Bell, Palette, Users, Trash2, Edit2, Plus, Loader2, Database, AlertTriangle } from 'lucide-react';
+import { User, Bell, Palette, Users, Trash2, Edit2, Plus, Loader2, Database, AlertTriangle, ShieldCheck, PenTool } from 'lucide-react';
 import { User as AppUser, Task, BackupConfig } from '../types';
 import { apiFetch } from '../apiInterceptor';
 import toast from 'react-hot-toast';
+import DigitalSignatureModal from './DigitalSignatureModal';
 
 interface SettingsViewProps {
   users: AppUser[];
   currentUserRole: 'admin' | 'user';
+  currentUserName?: string;
+  myDigitalSignature?: string | null;
   onUsersChange: () => void;
   theme?: 'light' | 'dark' | 'system';
   setTheme?: (theme: 'light' | 'dark' | 'system') => void;
@@ -20,7 +23,9 @@ interface SettingsViewProps {
 
 export default function SettingsView({ 
   users, 
-  currentUserRole, 
+  currentUserRole,
+  currentUserName,
+  myDigitalSignature = null,
   onUsersChange,
   theme = 'system',
   setTheme,
@@ -31,6 +36,7 @@ export default function SettingsView({
 }: SettingsViewProps) {
   const currentUser = auth.currentUser;
   const [activeTab, setActiveTab] = useState('profile');
+  const [isSignatureModalOpen, setIsSignatureModalOpen] = useState(false);
   
   // User Management State
   const [isEditingUser, setIsEditingUser] = useState<AppUser | null>(null);
@@ -344,6 +350,56 @@ export default function SettingsView({
                     />
                   </div>
                 </div>
+
+                <div className="pt-4 border-t border-[var(--border-color)] space-y-3">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                    <div>
+                      <h3 className="text-sm font-semibold text-[var(--text-primary)] flex items-center gap-1.5">
+                        <ShieldCheck className="w-4 h-4 text-emerald-500" />
+                        Tanda Tangan Digital (ICSystem Certified)
+                      </h3>
+                      <p className="text-xs text-[var(--text-muted)] mt-0.5">
+                        Simpan tanda tangan digital pribadi untuk menandatangani dokumen Berita Acara secara resmi.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setIsSignatureModalOpen(true)}
+                      className="btn-secondary text-xs py-2 px-3 inline-flex items-center gap-1.5 shrink-0 border border-[var(--border-color)]"
+                    >
+                      <PenTool className="w-3.5 h-3.5" />
+                      {myDigitalSignature ? 'Ubah Tanda Tangan' : 'Buat Tanda Tangan'}
+                    </button>
+                  </div>
+
+                  {myDigitalSignature ? (
+                    <div className="p-3 border border-[var(--border-color)] rounded-lg bg-white inline-flex flex-col items-center">
+                      <img
+                        src={myDigitalSignature}
+                        alt="Tanda Tangan Digital Tersimpan"
+                        className="max-h-14 max-w-[180px] object-contain"
+                      />
+                      <span className="text-[10px] text-emerald-600 font-medium mt-1">
+                        Tersimpan & Siap Digunakan
+                      </span>
+                    </div>
+                  ) : (
+                    <p className="text-xs text-[var(--text-muted)] italic">
+                      Belum ada tanda tangan digital tersimpan.
+                    </p>
+                  )}
+                </div>
+
+                {currentUser && (
+                  <DigitalSignatureModal
+                    isOpen={isSignatureModalOpen}
+                    onClose={() => setIsSignatureModalOpen(false)}
+                    userUid={currentUser.uid}
+                    userEmail={currentUser.email || ''}
+                    userName={currentUserName || currentUser.displayName || currentUser.email || 'User'}
+                    currentSignature={myDigitalSignature}
+                  />
+                )}
               </div>
             )}
 

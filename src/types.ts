@@ -175,3 +175,89 @@ export interface EmbedDashboard {
   created_at?: any;
   updated_at?: any;
 }
+
+export interface BeritaAcaraPartyGroup {
+  id: string;
+  label: string;
+  membersText: string;
+}
+
+export interface BeritaAcaraSigner {
+  id: string;
+  role_label: string;
+  party_side: 'SIRCLO' | 'EXTERNAL';
+  name: string;
+  title: string;
+  user_email?: string;
+  user_name?: string;
+  signature_image?: string;
+  signed_at?: string;
+  signed_at_display?: string;
+  signed_by_uid?: string;
+  signed_by_email?: string;
+  is_certified?: boolean;
+}
+
+export interface UserSignature {
+  uid: string;
+  email: string;
+  user_name: string;
+  signature_image: string;
+  updated_at?: any;
+}
+
+export interface BeritaAcaraTableBlock {
+  id: string;
+  title?: string;
+  headers: string[];
+  rows: string[][];
+  highlight_total_row?: boolean;
+}
+
+export interface BeritaAcaraImageItem {
+  id: string;
+  name: string;
+  data_url: string;
+  caption?: string;
+}
+
+export interface BeritaAcaraDropdownOption {
+  name: string;
+  code: string;
+}
+
+export interface BeritaAcara {
+  id: string;
+  ba_number: string;
+  sequence_number: number;
+  process_name: string;
+  subject_name: string;
+  subject_code: string;
+  external_party_type: string;
+  external_party_name: string;
+  external_party_code: string;
+  period_month: number;
+  period_year: number;
+  period_label: string;
+  ba_date: string;
+  location: string;
+  reconciliation_start_date: string;
+  reconciliation_end_date: string;
+  intro_purpose_text?: string;
+  closing_text?: string;
+  sirclo_parties: BeritaAcaraPartyGroup[];
+  external_parties: BeritaAcaraPartyGroup[];
+  signers: BeritaAcaraSigner[];
+  summary_mode: 'table' | 'image' | 'both';
+  summary_tables: BeritaAcaraTableBlock[];
+  summary_images: BeritaAcaraImageItem[];
+  attachment_mode: 'table' | 'image' | 'both';
+  attachment_tables: BeritaAcaraTableBlock[];
+  attachment_images: BeritaAcaraImageItem[];
+  email_subject: string;
+  status: 'DRAFT' | 'FINAL';
+  authorId: string;
+  created_by: string;
+  created_at?: any;
+  updated_at?: any;
+}

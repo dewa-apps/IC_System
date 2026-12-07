@@ -1108,6 +1108,8 @@ function SidebarItem({ icon, label, active, collapsed, visible, onClick, subItem
 
 export default function App() {
   const currentUser = auth.currentUser;
+  const currentUserUid = currentUser?.uid || null;
+  const currentUserEmail = currentUser?.email || '';
   const currentUserName = currentUser?.displayName || currentUser?.email || 'Unknown User';
   const currentUserPhoto = currentUser?.photoURL;
 
@@ -1623,19 +1625,12 @@ export default function App() {
     fetchTasks();
     fetchTemplates();
     fetchMetadataOptions();
-  }, [currentUser]);
+  }, [currentUserUid]);
 
-  const myNameInDb = users.find(u => u.email === currentUser?.email)?.name || currentUserName;
+  const myNameInDb = users.find(u => u.email === currentUserEmail)?.name || currentUserName;
 
   useEffect(() => {
-    if (!currentUser) return;
-    
-    // Subscribe to system activity logs (limit to 100 for global audit)
-    const q = query(collection(db, 'activity_log'), orderBy('created_at', 'desc'), limit(100));
-    const unsubscribeLogs = onSnapshot(q, (snapshot) => {
-      const logs = snapshot.docs.map(formatDoc) as ActivityLog[];
-      setSystemLogs(logs);
-    }, (err) => console.error("Global activity log listener error:", err));
+    if (!currentUserUid) return;
     
     // Subscribe to metadata settings
     const unsubscribeMeta = onSnapshot(doc(db, 'metadata', 'settings'), (docSnap) => {
@@ -1648,10 +1643,22 @@ export default function App() {
     });
 
     return () => {
-      unsubscribeLogs();
       unsubscribeMeta();
     };
-  }, [currentUser]);
+  }, [currentUserUid]);
+
+  // Subscribe to global Audit Log only when an admin opens the Audit Log view
+  useEffect(() => {
+    if (!currentUserUid || currentUserRole !== 'admin' || currentView !== 'audit') return;
+
+    const q = query(collection(db, 'activity_log'), orderBy('created_at', 'desc'), limit(100));
+    const unsubscribeLogs = onSnapshot(q, (snapshot) => {
+      const logs = snapshot.docs.map(formatDoc) as ActivityLog[];
+      setSystemLogs(logs);
+    }, (err) => console.error("Global activity log listener error:", err));
+
+    return () => unsubscribeLogs();
+  }, [currentUserUid, currentUserRole, currentView]);
 
   const [isRefreshingWarehouse, setIsRefreshingWarehouse] = useState(false);
 
@@ -1909,7 +1916,8 @@ export default function App() {
     if (myNameInDb) {
       const q = query(
         collection(db, 'notifications'), 
-        where('recipient', '==', myNameInDb)
+        where('recipient', '==', myNameInDb),
+        limit(100)
       );
       const unsubscribe = onSnapshot(q, (snapshot) => {
         const rawNotifs = snapshot.docs.map(doc => ({
@@ -2062,16 +2070,27 @@ export default function App() {
     checkUpcomingJadwal();
   }, [dataJadwal, currentUserRole, users]);
 
-  // Automatic H+2 signature reminder for pending FINAL Berita Acara documents
+  // Automatic H+2 signature reminder for pending FINAL Berita Acara documents (throttled every 6 hours per browser)
   useEffect(() => {
-    if (!currentUser || users.length === 0 || dataBeritaAcara.length === 0) return;
+    if (!currentUserUid || users.length === 0 || dataBeritaAcara.length === 0) return;
 
     const REMINDER_INTERVAL_MS = 48 * 3600 * 1000;
+    const CHECK_COOLDOWN_MS = 6 * 3600 * 1000;
+    const storageKey = `ic_ba_h2_last_check_${currentUserUid}`;
     const checkPendingBaReminders = async () => {
       const nowMs = Date.now();
+      try {
+        const lastCheck = Number(localStorage.getItem(storageKey) || '0');
+        if (lastCheck && nowMs - lastCheck < CHECK_COOLDOWN_MS) {
+          return;
+        }
+      } catch {
+        // Ignore storage read errors
+      }
+
       const candidates = dataBeritaAcara.filter((ba) => {
         if (ba.status !== 'FINAL') return false;
-        if (ba.authorId !== currentUser.uid && currentUserRole !== 'admin') return false;
+        if (ba.authorId !== currentUserUid && currentUserRole !== 'admin') return false;
         if (processedBaReminderRef.current.has(ba.id)) return false;
 
         const pendingSigners = (ba.signers || []).filter(
@@ -2085,6 +2104,11 @@ export default function App() {
       });
 
       if (candidates.length === 0) return;
+      try {
+        localStorage.setItem(storageKey, String(nowMs));
+      } catch {
+        // Ignore storage write errors
+      }
       candidates.forEach((ba) => processedBaReminderRef.current.add(ba.id));
 
       for (const ba of candidates) {
@@ -2197,7 +2221,7 @@ export default function App() {
     };
 
     checkPendingBaReminders();
-  }, [dataBeritaAcara, currentUser, currentUserRole, users, currentUserName]);
+  }, [dataBeritaAcara, currentUserUid, currentUserRole, users, currentUserName]);
 
   const myEmailLowerForBa = (currentUser?.email || '').trim().toLowerCase();
   const pendingBaSignCount = React.useMemo(() => {
@@ -2499,7 +2523,7 @@ export default function App() {
   };
 
   useEffect(() => {
-    if (!currentUser) return;
+    if (!currentUserUid) return;
     
     const unsubscribe = onSnapshot(collection(db, 'users'), async (snapshot) => {
       const data = snapshot.docs.map(formatDoc) as AppUser[];
@@ -2533,14 +2557,14 @@ export default function App() {
     });
 
     return () => unsubscribe();
-  }, [currentUser, currentUserName]);
+  }, [currentUserUid, currentUserEmail, currentUserName]);
 
   const fetchTasks = async () => {
     // Left as placeholder if anything explicitly calls it
   };
 
   useEffect(() => {
-    if (!currentUser) return;
+    if (!currentUserUid) return;
     
     setLoading(true);
     const q = query(
@@ -2560,7 +2584,7 @@ export default function App() {
     });
 
     return () => unsubscribe();
-  }, [currentUser]);
+  }, [currentUserUid]);
 
   const fetchMetadataOptions = async () => {
     // Placeholder
@@ -2571,7 +2595,7 @@ export default function App() {
   };
 
   useEffect(() => {
-    if (!currentUser) return;
+    if (!currentUserUid) return;
     
     const unsubscribeMeta = onSnapshot(doc(db, 'metadata', 'dropdowns'), (docSnap) => {
       if (docSnap.exists()) {
@@ -2598,26 +2622,27 @@ export default function App() {
       }
     });
 
-    const unsubscribeTemplates = onSnapshot(collection(db, 'templates'), (snapshot) => {
+    const unsubscribeTemplates = onSnapshot(query(collection(db, 'templates'), limit(200)), (snapshot) => {
       setTemplates(snapshot.docs.map(formatDoc) as Template[]);
     });
 
-    const unsubscribeDataLinks = onSnapshot(collection(db, 'data_list_link'), (snapshot) => {
+    const unsubscribeDataLinks = onSnapshot(query(collection(db, 'data_list_link'), limit(1000)), (snapshot) => {
       const links = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() })) as DataListLink[];
       setDataLinks(links);
     });
 
-    const unsubscribeDataJadwal = onSnapshot(collection(db, 'data_list_jadwal'), (snapshot) => {
+    const unsubscribeDataJadwal = onSnapshot(query(collection(db, 'data_list_jadwal'), limit(1000)), (snapshot) => {
       const jadwal = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() })) as DataListJadwal[];
       setDataJadwal(jadwal);
     });
 
-    const unsubscribeDataKlaim = onSnapshot(collection(db, 'data_list_klaim'), (snapshot) => {
+    const unsubscribeDataKlaim = onSnapshot(query(collection(db, 'data_list_klaim'), limit(1000)), (snapshot) => {
       const klaim = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() })) as DataListKlaim[];
       setDataKlaim(klaim);
     });
 
-    const beritaAcaraQuery = query(collection(db, 'berita_acara'), orderBy('updated_at', 'desc'));
+    // Bound Berita Acara initial fetch to latest 100 docs (docs contain base64 signatures/images billed per 4 KiB)
+    const beritaAcaraQuery = query(collection(db, 'berita_acara'), orderBy('updated_at', 'desc'), limit(100));
     const unsubscribeBeritaAcara = onSnapshot(
       beritaAcaraQuery,
       (snapshot) => {
@@ -2637,7 +2662,7 @@ export default function App() {
       unsubscribeDataKlaim();
       unsubscribeBeritaAcara();
     };
-  }, [currentUser]);
+  }, [currentUserUid]);
 
   const handleSaveTemplate = async () => {
     if (!templateName.trim()) return;

@@ -15,6 +15,25 @@ const config = JSON.parse(configStr);
 const firebaseApp = initializeApp(config);
 const db = getFirestore(firebaseApp, config.firestoreDatabaseId);
 
+// Short-lived in-memory caches to shield Firestore from repeated webhook retries
+const MISSING_ENTITY_TTL_MS = 10 * 60 * 1000;
+const USER_CACHE_TTL_MS = 15 * 60 * 1000;
+const DIVISION_CACHE_TTL_MS = 30 * 60 * 1000;
+const MAX_CACHE_ENTRIES = 500;
+
+const missingThreadCache = new Map<string, number>();
+const missingParentCache = new Map<string, number>();
+const userLookupCache = new Map<string, { value: { id: string; name?: string; email?: string; [key: string]: any } | null; expiresAt: number }>();
+const divisionCache = new Map<string, { value: string; expiresAt: number }>();
+
+function setBoundedCache<K, V>(map: Map<K, V>, key: K, value: V) {
+  if (map.size >= MAX_CACHE_ENTRIES && !map.has(key)) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey !== undefined) map.delete(oldestKey);
+  }
+  map.set(key, value);
+}
+
 async function startServer() {
   const app = express();
   const PORT = 3000;
@@ -56,16 +75,26 @@ async function startServer() {
         const cleanLower = rawEmailInput.trim().toLowerCase();
         if (!cleanLower || !cleanLower.includes("@")) return null;
 
+        const now = Date.now();
+        const cached = userLookupCache.get(cleanLower);
+        if (cached && cached.expiresAt > now) {
+          return cached.value;
+        }
+
         try {
           const directSnap = await getDoc(doc(db, "users", cleanLower));
           if (directSnap.exists() && directSnap.data()?.name) {
-            return { id: directSnap.id, ...(directSnap.data() as Record<string, any>) };
+            const found = { id: directSnap.id, ...(directSnap.data() as Record<string, any>) };
+            setBoundedCache(userLookupCache, cleanLower, { value: found, expiresAt: now + USER_CACHE_TTL_MS });
+            return found;
           }
 
           const lowerQuery = query(collection(db, "users"), where("email", "==", cleanLower), limit(1));
           const lowerSnap = await getDocs(lowerQuery);
           if (!lowerSnap.empty && lowerSnap.docs[0].data()?.name) {
-            return { id: lowerSnap.docs[0].id, ...(lowerSnap.docs[0].data() as Record<string, any>) };
+            const found = { id: lowerSnap.docs[0].id, ...(lowerSnap.docs[0].data() as Record<string, any>) };
+            setBoundedCache(userLookupCache, cleanLower, { value: found, expiresAt: now + USER_CACHE_TTL_MS });
+            return found;
           }
 
           const rawTrimmed = rawEmailInput.trim();
@@ -73,9 +102,13 @@ async function startServer() {
             const rawQuery = query(collection(db, "users"), where("email", "==", rawTrimmed), limit(1));
             const rawSnap = await getDocs(rawQuery);
             if (!rawSnap.empty && rawSnap.docs[0].data()?.name) {
-              return { id: rawSnap.docs[0].id, ...(rawSnap.docs[0].data() as Record<string, any>) };
+              const found = { id: rawSnap.docs[0].id, ...(rawSnap.docs[0].data() as Record<string, any>) };
+              setBoundedCache(userLookupCache, cleanLower, { value: found, expiresAt: now + USER_CACHE_TTL_MS });
+              return found;
             }
           }
+
+          setBoundedCache(userLookupCache, cleanLower, { value: null, expiresAt: now + USER_CACHE_TTL_MS });
         } catch (userLookupErr) {
           console.error("Error finding user by email:", userLookupErr);
         }
@@ -107,6 +140,16 @@ async function startServer() {
           return res.status(400).json({ success: false, message: "email_thread_id wajib diisi untuk mark_done." });
         }
 
+        const cachedMissingUntil = missingThreadCache.get(threadId);
+        if (cachedMissingUntil && cachedMissingUntil > Date.now()) {
+          return res.status(200).json({
+            success: false,
+            code: "TASK_NOT_FOUND",
+            cached: true,
+            message: `Task dengan email_thread_id ${threadId} belum ditemukan di database.`
+          });
+        }
+
         const existingTaskQuery = query(
           collection(db, "tasks"),
           where("email_thread_id", "==", threadId),
@@ -115,6 +158,7 @@ async function startServer() {
         const existingTaskSnap = await getDocs(existingTaskQuery);
 
         if (existingTaskSnap.empty) {
+          setBoundedCache(missingThreadCache, threadId, Date.now() + MISSING_ENTITY_TTL_MS);
           return res.status(200).json({
             success: false,
             code: "TASK_NOT_FOUND",
@@ -122,10 +166,42 @@ async function startServer() {
           });
         }
 
+        missingThreadCache.delete(threadId);
         const taskDoc = existingTaskSnap.docs[0];
         const existingTask = taskDoc.data();
-        const currentStatus = String(existingTask.status || "TODO");
+        const currentStatus = String(existingTask.status || "TODO").toUpperCase();
         const currentAssignee = String(existingTask.assignee || "").trim();
+
+        // Exclude CLOSED tasks from automatic #Done# status update
+        if (currentStatus === "CLOSED") {
+          return res.status(200).json({
+            success: true,
+            id: taskDoc.id,
+            display_id: existingTask.display_id || "",
+            status: currentStatus,
+            assignee: currentAssignee,
+            updated_status: false,
+            updated_assignee: false,
+            skipped_closed: true,
+            matched_user: null,
+            message: "Task sudah berstatus CLOSED sehingga dikecualikan dari #Done#."
+          });
+        }
+
+        // Skip user lookup when task is already DONE and assigned
+        if (currentStatus === "DONE" && currentAssignee) {
+          return res.status(200).json({
+            success: true,
+            id: taskDoc.id,
+            display_id: existingTask.display_id || "",
+            status: currentStatus,
+            assignee: currentAssignee,
+            updated_status: false,
+            updated_assignee: false,
+            matched_user: null,
+            message: "Task sudah berstatus DONE."
+          });
+        }
 
         const { email: doneEmail, rawEmail: doneRawEmail, displayName: doneDisplayName } = extractEmailAndName(doneByRaw);
         const matchedUser = doneEmail ? await findRegisteredUserByEmail(doneRawEmail || doneEmail) : null;
@@ -185,38 +261,25 @@ async function startServer() {
         return res.status(400).json({ error: "No taskData provided" });
       }
 
-      let division = "";
-      if (taskData.requestor) {
-        const pastTasksQuery = query(collection(db, "tasks"), where("requestor", "==", taskData.requestor), where("division", "!=", ""), limit(1));
-        const pastTasks = await getDocs(pastTasksQuery);
-        if (!pastTasks.empty && pastTasks.docs[0].data().division) {
-          division = pastTasks.docs[0].data().division;
-        }
-      }
-
-      let authorName = taskData.authorName || taskData.authorId || taskData.requestor || "Unknown";
-      
-      try {
-        let searchEmail = taskData.authorId || taskData.authorName || taskData.requestor;
-        if (searchEmail && searchEmail.includes('<') && searchEmail.includes('>')) {
-           const match = searchEmail.match(/<([^>]+)>/);
-           if (match) searchEmail = match[1];
-        }
-        if (searchEmail) searchEmail = searchEmail.trim();
-        
-        if (searchEmail) {
-          const usersMatchQuery = query(collection(db, "users"), where("email", "==", searchEmail), limit(1));
-          const usersMatch = await getDocs(usersMatchQuery);
-          if (!usersMatch.empty && usersMatch.docs[0].data().name) {
-             authorName = usersMatch.docs[0].data().name;
-          } else if ((taskData.authorId || "").includes('<')) {
-             const namePart = taskData.authorId.split('<')[0].trim();
-             if (namePart) authorName = namePart.replace(/['"]/g, '');
+      const resolveAuthorName = async (): Promise<string> => {
+        let resolved = taskData.authorName || taskData.authorId || taskData.requestor || "Unknown";
+        try {
+          const rawAuthor = String(taskData.authorId || taskData.authorName || taskData.requestor || "");
+          const { email, rawEmail, displayName } = extractEmailAndName(rawAuthor);
+          if (email) {
+            const matched = await findRegisteredUserByEmail(rawEmail || email);
+            if (matched?.name) {
+              return String(matched.name).trim();
+            }
           }
+          if (displayName) {
+            resolved = displayName;
+          }
+        } catch (e) {
+          console.error("Error finding user for authorName", e);
         }
-      } catch (e) {
-        console.error("Error finding user for authorName", e);
-      }
+        return resolved;
+      };
 
       const debugInfo: any = { 
         received_parent_id: taskData.parent_task_id, 
@@ -226,6 +289,17 @@ async function startServer() {
       if (taskData.parent_task_id) {
         const parentId = String(taskData.parent_task_id).trim().toUpperCase();
         debugInfo.parsed_parent_id = parentId;
+
+        const cachedMissingParentUntil = missingParentCache.get(parentId);
+        if (cachedMissingParentUntil && cachedMissingParentUntil > Date.now()) {
+          return res.status(200).json({
+            success: false,
+            code: "PARENT_NOT_FOUND",
+            cached: true,
+            message: `Gagal: Parent task ${parentId} tidak ditemukan di database. Pastikan ID Task sudah benar.`,
+            debug: debugInfo
+          });
+        }
         
         try {
           const parentTasksQuery = query(collection(db, "tasks"), where("display_id", "==", parentId), limit(1));
@@ -240,6 +314,7 @@ async function startServer() {
             const isDuplicate = existingSubtasks.some((st: any) => st.title === taskData.title);
             
             if (!isDuplicate) {
+              const authorName = await resolveAuthorName();
               const newSubtask = {
                 id: Math.random().toString(36).substr(2, 9),
                 title: taskData.title,
@@ -264,10 +339,13 @@ async function startServer() {
                 console.error("Error creating activity log for subtask:", logError);
               }
             }
+            missingParentCache.delete(parentId);
             return res.status(200).json({ success: true, message: "Added as subtask", id: parentDoc.id, debug: debugInfo });
           } else {
+            setBoundedCache(missingParentCache, parentId, Date.now() + MISSING_ENTITY_TTL_MS);
             return res.status(200).json({ 
-              success: false, 
+              success: false,
+              code: "PARENT_NOT_FOUND",
               message: `Gagal: Parent task ${parentId} tidak ditemukan di database. Pastikan ID Task sudah benar.`,
               debug: debugInfo
             });
@@ -311,9 +389,28 @@ async function startServer() {
         const existingInfoQuery = query(collection(db, "tasks"), where("email_thread_id", "==", normalizedThreadId), limit(1));
         const existingInfo = await getDocs(existingInfoQuery);
         if (!existingInfo.empty) {
+          missingThreadCache.delete(normalizedThreadId);
           return res.status(200).json({ success: true, message: "Task already created for this email thread.", id: existingInfo.docs[0].id });
         }
       }
+
+      let division = "";
+      const reqKey = String(taskData.requestor || "").trim();
+      if (reqKey) {
+        const cachedDiv = divisionCache.get(reqKey);
+        if (cachedDiv && cachedDiv.expiresAt > Date.now()) {
+          division = cachedDiv.value;
+        } else {
+          const pastTasksQuery = query(collection(db, "tasks"), where("requestor", "==", reqKey), where("division", "!=", ""), limit(1));
+          const pastTasks = await getDocs(pastTasksQuery);
+          if (!pastTasks.empty && pastTasks.docs[0].data().division) {
+            division = String(pastTasks.docs[0].data().division);
+          }
+          setBoundedCache(divisionCache, reqKey, { value: division, expiresAt: Date.now() + DIVISION_CACHE_TTL_MS });
+        }
+      }
+
+      const authorName = await resolveAuthorName();
 
       const metadataRef = doc(db, 'metadata', 'taskSequence');
       const newDisplayId = await runTransaction(db, async (transaction) => {
@@ -406,6 +503,8 @@ async function startServer() {
       }
 
       const result = await addDoc(collection(db, "tasks"), newTaskPayload);
+      if (normalizedThreadId) missingThreadCache.delete(normalizedThreadId);
+      missingParentCache.delete(newDisplayId.toUpperCase());
 
       try {
         await addDoc(collection(db, "activity_log"), {

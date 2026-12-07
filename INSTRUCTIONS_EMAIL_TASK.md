@@ -8,7 +8,7 @@ Aplikasi Anda sekarang memiliki Endpoint Webhook `POST /api/webhooks/email-task`
 - Memberikan Task ID berurutan (`IC-000XX`)
 - Melengkapi *Division* sesuai riwayat task Requestor sebelumnya
 - Menyimpan detail metadata email (`email_thread_id`, `email_message_id`, `email_subject`, `email_from`, `email_to`, `email_cc`) agar aplikasi dapat menampilkan info asal email dan mengirim **Reply All** saat task di-assign atau dibalas manual.
-- Mengubah status task menjadi **`DONE`** otomatis ketika ditemukan `#Done#` di thread email yang memiliki `#task#`, sekaligus mengisi **Assignee** secara otomatis apabila masih kosong dan email pengirim `#Done#` terdaftar di daftar **Users** aplikasi (tercatat di **Activity Log** tanpa mengirim email otomatis).
+- Mengubah status task menjadi **`DONE`** otomatis ketika ditemukan `#Done#` di thread email yang memiliki `#task#` (**kecuali** task yang sudah berstatus **`CLOSED`** akan tetap `CLOSED`), sekaligus mengisi **Assignee** secara otomatis apabila masih kosong dan email pengirim `#Done#` terdaftar di daftar **Users** aplikasi (tercatat di **Activity Log** tanpa mengirim email otomatis).
 
 > **Catatan Server**: Jika sebelumnya Anda menghapus file `firebase-applet-config.json`, harap jalankan Firebase setup kembali karena file tersebut terhapus di lingkungan pengembangan. Aplikasi saat ini menggunakan konfigurasi demo.
 
@@ -48,6 +48,16 @@ function processEmailTasks() {
     doneLabel = GmailApp.createLabel(doneLabelName);
   }
 
+  // Label penanda gagal permanen setelah melebihi batas retry (mencegah loop Firestore tiap menit)
+  var errorLabelName = "IC-Task-Error";
+  var errorLabel = GmailApp.getUserLabelByName(errorLabelName);
+  if (!errorLabel) {
+    errorLabel = GmailApp.createLabel(errorLabelName);
+  }
+
+  var MAX_RETRIES = 3;
+  var MAX_THREADS_PER_RUN = 20;
+
   // URL untuk endpoint webhook di server kita
   // Karena script dijalankan dari luar (Apps Script), Anda harus menggunakan URL public (misalnya Vercel Anda).
   // Jangan gunakan URL Dev AI Studio karena diproteksi oleh proxy autentikasi Google.
@@ -56,8 +66,8 @@ function processEmailTasks() {
 
   // Cari thread yang ditujukan ke grup, ada #task# atau #parent_task# dan BELUM dilabeli
   // Ini termasuk email di Kotak Masuk (Inbox) maupun Terkirim (Sent)
-  var query = 'to:inventorycontrol@sirclo.com ("#task#" OR "#parent_task#") -label:' + labelName;
-  var threads = GmailApp.search(query);
+  var query = 'to:inventorycontrol@sirclo.com ("#task#" OR "#parent_task#") -label:' + labelName + ' -label:' + errorLabelName;
+  var threads = GmailApp.search(query, 0, MAX_THREADS_PER_RUN);
   var candidateDoneThreads = [];
   var candidateDoneMap = {};
   
@@ -233,14 +243,21 @@ function processEmailTasks() {
            if (result.message) {
               Logger.log("Message: " + result.message);
            }
-           // Tandai dengan label agar script tidak mengeksekusinya lagi di menit berikutnya
+           // Tandai dengan label agar script tidak mengeksekusinya lagi di siklus berikutnya
            thread.addLabel(processedLabel);
+           clearThreadRetryCount("create", thread.getId());
            if (!candidateDoneMap[thread.getId()] && threadHasDoneHashtag(messages)) {
              candidateDoneMap[thread.getId()] = true;
              candidateDoneThreads.push(thread);
            }
         } else {
            Logger.log("Gagal memproses Task: " + result.message);
+           var failCount = incrementThreadRetryCount("create", thread.getId());
+           if (failCount >= MAX_RETRIES) {
+             Logger.log("Melewati batas retry (" + MAX_RETRIES + "x) untuk thread " + thread.getId() + " — diberi label " + errorLabelName);
+             thread.addLabel(errorLabel);
+             clearThreadRetryCount("create", thread.getId());
+           }
         }
       } catch (parseError) {
         Logger.log("Respon backend bukan JSON valid: " + responseText);
@@ -251,12 +268,12 @@ function processEmailTasks() {
   }
 
   // Jalankan pengecekan #Done# pada thread yang sudah punya #task# / IC-Task-Created
-  processDoneEmailTasks(webhookUrl, secretKey, labelName, doneLabelName, doneLabel, candidateDoneThreads);
+  processDoneEmailTasks(webhookUrl, secretKey, labelName, doneLabelName, doneLabel, errorLabelName, errorLabel, MAX_RETRIES, MAX_THREADS_PER_RUN, candidateDoneThreads);
 }
 
-function processDoneEmailTasks(webhookUrl, secretKey, createdLabelName, doneLabelName, doneLabel, candidateDoneThreads) {
-  var doneQuery = '(label:' + createdLabelName + ' OR (to:inventorycontrol@sirclo.com "#task#")) "#done#" -label:' + doneLabelName;
-  var searchThreads = GmailApp.search(doneQuery);
+function processDoneEmailTasks(webhookUrl, secretKey, createdLabelName, doneLabelName, doneLabel, errorLabelName, errorLabel, maxRetries, maxThreadsPerRun, candidateDoneThreads) {
+  var doneQuery = '(label:' + createdLabelName + ' OR (to:inventorycontrol@sirclo.com "#task#")) "#done#" -label:' + doneLabelName + ' -label:' + errorLabelName;
+  var searchThreads = GmailApp.search(doneQuery, 0, maxThreadsPerRun);
   var seenThreadIds = {};
   var allThreads = [];
 
@@ -280,7 +297,7 @@ function processDoneEmailTasks(webhookUrl, secretKey, createdLabelName, doneLabe
 
   for (var i = 0; i < allThreads.length; i++) {
     var thread = allThreads[i];
-    if (threadHasLabelName(thread, doneLabelName)) {
+    if (threadHasLabelName(thread, doneLabelName) || threadHasLabelName(thread, errorLabelName)) {
       continue;
     }
 
@@ -317,10 +334,18 @@ function processDoneEmailTasks(webhookUrl, secretKey, createdLabelName, doneLabe
       try {
         var result = JSON.parse(responseText);
         if (result.success) {
-          Logger.log("Sukses update DONE task: " + (result.display_id || result.id));
+          Logger.log("Sukses proses #Done# task: " + (result.display_id || result.id) + (result.skipped_closed ? " (status CLOSED dilewati)" : ""));
           thread.addLabel(doneLabel);
+          clearThreadRetryCount("done", thread.getId());
         } else {
           Logger.log("Belum bisa mark DONE (" + thread.getId() + "): " + result.message);
+          // Jangan hitung retry saat respons berasal dari cache sementara hanya jika belum pernah dicoba
+          var doneFailCount = incrementThreadRetryCount("done", thread.getId());
+          if (doneFailCount >= maxRetries) {
+            Logger.log("Melewati batas retry #Done# (" + maxRetries + "x) untuk thread " + thread.getId() + " — diberi label " + errorLabelName);
+            thread.addLabel(errorLabel);
+            clearThreadRetryCount("done", thread.getId());
+          }
         }
       } catch (parseErr) {
         Logger.log("Respon #Done# backend bukan JSON valid: " + responseText);
@@ -332,6 +357,27 @@ function processDoneEmailTasks(webhookUrl, secretKey, createdLabelName, doneLabe
 }
 
 // ======================== Helpers ========================
+function getRetryPropKey(scope, threadId) {
+  return "ic_retry_" + scope + "_" + threadId;
+}
+
+function incrementThreadRetryCount(scope, threadId) {
+  try {
+    var props = PropertiesService.getScriptProperties();
+    var key = getRetryPropKey(scope, threadId);
+    var next = (parseInt(props.getProperty(key) || "0", 10) || 0) + 1;
+    props.setProperty(key, String(next));
+    return next;
+  } catch (e) {
+    return 1;
+  }
+}
+
+function clearThreadRetryCount(scope, threadId) {
+  try {
+    PropertiesService.getScriptProperties().deleteProperty(getRetryPropKey(scope, threadId));
+  } catch (e) {}
+}
 function extractNameFromEmail(senderStr) {
   var match = senderStr.match(/^(.*?)\s*</);
   return match ? match[1].replace(/"/g, '').trim() : senderStr;
@@ -554,15 +600,32 @@ function mergeEmailHeaders(headerList) {
    - **Choose which function to run:** `processEmailTasks`
    - **Select event source:** `Time-driven`
    - **Select type of time based trigger:** `Minutes timer`
-   - **Select minute interval:** `Every 1 minute` (atau Every 5 minutes)
+   - **Select minute interval:** `Every 5 minutes` *(disarankan untuk menghemat kuota Firestore; hindari 1 menit jika tidak mendesak)*
 4. Simpan trigger. Script akan meminta izin (authorization) untuk mengakses Gmail dan external request (URL Fetch) Anda. Klik Allow.
+
+## 4. Index Firestore yang Wajib Dibuat (Hemat Kuota Enterprise)
+Pada **Firestore Enterprise Edition**, *single-field index* tidak dibuat otomatis. Tanpa index, setiap query webhook memindai seluruh isi koleksi (*full collection scan*) dan memakan banyak read unit (4 KiB/unit). Buat index berikut di **Firebase Console → Firestore Database → Indexes**:
+
+| Collection | Field | Order | Kegunaan |
+| :--- | :--- | :--- | :--- |
+| `tasks` | `email_thread_id` | Ascending | Cek duplikat & pencarian `#Done#` |
+| `tasks` | `display_id` | Ascending | Pencarian `#parent_task#` |
+| `tasks` | `created_at` | Descending | Daftar task terbaru |
+| `tasks` | `requestor` + `division` | Ascending | Auto-fill divisi dari riwayat requestor |
+| `users` | `email` | Ascending | Fallback lookup nama user |
+| `activity_log` | `task_id` | Ascending | Riwayat aktivitas task & Berita Acara |
+| `activity_log` | `created_at` | Descending | Audit Log global |
+| `notifications` | `recipient` | Ascending | Notifikasi per user |
+| `berita_acara` | `updated_at` | Descending | Daftar Berita Acara terbaru |
+
+*(Jika ada thread yang diberi label `IC-Task-Error` karena gagal 3× berturut-turut, periksa log GAS lalu lepas label tersebut bila ingin dicoba ulang.)*
 
 ## Validasi Flow System
 Dengan ini:
 1. Jika Budi email, lalu Tono membalas, task tidak akan terbentuk karena belum dibaca GAS (tidak ada `#task#`).
 2. Jika Reva me-_reply_ dengan kode `#task#Buatkan...`:
-   - GAS terpicu di menit bersangkutan.
-   - Task terbentuk lengkap dengan metadata email (`email_thread_id`, `email_subject`, `email_from`, `email_to`, `email_cc`) dan GAS menandai Thread dengan label `IC-Task-Created` agar menit selanjutnya diabaikan.
+   - GAS terpicu pada siklus berikutnya.
+   - Task terbentuk lengkap dengan metadata email (`email_thread_id`, `email_subject`, `email_from`, `email_to`, `email_cc`) dan GAS menandai Thread dengan label `IC-Task-Created` agar tidak diproses ulang.
    - Di Server Aplikasi:
      - Di-cek apakah `email_thread_id` sudah ada. Jika ada, di-*drop* atau di-_skip_ agar **tidak pernah Duplicate**.
      - Di-cek _request_ dari Budi apakah _Division_-nya terekam sebelumnya di database. Jika ya, akan diterapkan.
@@ -573,8 +636,8 @@ Dengan ini:
    - Pastikan **Google Apps Script Web App (`google-apps-script/code.gs`)** sudah di-deploy ulang dengan versi terbaru yang memiliki handler `replyAllEmail` (menggunakan `message.reply()` + filter CC khusus `@sirclo.com` dan fallback otomatis ke `MailApp.sendEmail`).
 4. **Update Status ke `DONE` Otomatis via `#Done#`**:
    - Jika pada thread email yang sudah memiliki `#task#` (berlabel `IC-Task-Created`) terdapat balasan berisi `#Done#`, GAS membaca isi pesan non-kutipan (*non-quoted body*), mengidentifikasi pengirim pertama yang menuliskan `#Done#`, lalu mengirim `action: "mark_done"` ke webhook dengan `email_thread_id` dan `done_by_email`.
-   - Webhook mencari task terkait berdasarkan `email_thread_id`, mengubah `status` menjadi `DONE`, dan apabila `assignee` masih kosong maka otomatis mengisi `assignee` menggunakan nama user jika email pengirim `#Done#` terdaftar pada koleksi **Users** aplikasi (jika belum terdaftar, `assignee` tetap kosong).
-   - Perubahan dicatat di **Activity Log** task tanpa mengirim email otomatis, lalu thread Gmail diberi label `IC-Task-Done` agar tidak diproses ulang.
+   - Webhook mencari task terkait berdasarkan `email_thread_id`. Jika status task saat ini sudah **`CLOSED`**, status **tidak diubah** (tetap `CLOSED`) dan thread tetap diberi label `IC-Task-Done`. Untuk status lainnya (`TODO`, `IN_PROGRESS`, `REVIEW`), `status` diubah menjadi `DONE`, dan apabila `assignee` masih kosong maka otomatis diisi menggunakan nama user jika email pengirim `#Done#` terdaftar pada koleksi **Users** aplikasi.
+   - Perubahan dicatat di **Activity Log** task tanpa mengirim email otomatis, lalu thread Gmail diberi label `IC-Task-Done` agar tidak diproses ulang. Jika task tidak ditemukan setelah 3× percobaan berturut-turut, thread diberi label `IC-Task-Error` untuk mencegah pemborosan kuota Firestore.
 
 ### Opsi B: Menggunakan Sistem User Baru (Akun Layanan)
 Langkah ini cukup rapi tetapi membutuhkan akun (dan berpotensi biaya lisensi Workspace) tambahan:

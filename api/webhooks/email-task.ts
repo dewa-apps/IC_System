@@ -30,6 +30,25 @@ if (!admin.apps.length) {
   }
 }
 
+// Short-lived in-memory caches (warm serverless instance) to shield Firestore from repeated webhook retries
+const MISSING_ENTITY_TTL_MS = 10 * 60 * 1000;
+const USER_CACHE_TTL_MS = 15 * 60 * 1000;
+const DIVISION_CACHE_TTL_MS = 30 * 60 * 1000;
+const MAX_CACHE_ENTRIES = 500;
+
+const missingThreadCache = new Map<string, number>();
+const missingParentCache = new Map<string, number>();
+const userLookupCache = new Map<string, { value: { id: string; name?: string; email?: string; [key: string]: any } | null; expiresAt: number }>();
+const divisionCache = new Map<string, { value: string; expiresAt: number }>();
+
+function setBoundedCache<K, V>(map: Map<K, V>, key: K, value: V) {
+  if (map.size >= MAX_CACHE_ENTRIES && !map.has(key)) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey !== undefined) map.delete(oldestKey);
+  }
+  map.set(key, value);
+}
+
 export default async function handler(req: VercelRequest, res: VercelResponse) {
   // CORS configuration
   res.setHeader('Access-Control-Allow-Credentials', 'true')
@@ -89,10 +108,18 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
       const cleanLower = rawEmailInput.trim().toLowerCase();
       if (!cleanLower || !cleanLower.includes("@")) return null;
 
+      const now = Date.now();
+      const cached = userLookupCache.get(cleanLower);
+      if (cached && cached.expiresAt > now) {
+        return cached.value;
+      }
+
       try {
         const directSnap = await db.collection("users").doc(cleanLower).get();
         if (directSnap.exists && directSnap.data()?.name) {
-          return { id: directSnap.id, ...(directSnap.data() as Record<string, any>) };
+          const found = { id: directSnap.id, ...(directSnap.data() as Record<string, any>) };
+          setBoundedCache(userLookupCache, cleanLower, { value: found, expiresAt: now + USER_CACHE_TTL_MS });
+          return found;
         }
 
         const lowerSnap = await db.collection("users")
@@ -100,7 +127,9 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           .limit(1)
           .get();
         if (!lowerSnap.empty && lowerSnap.docs[0].data()?.name) {
-          return { id: lowerSnap.docs[0].id, ...(lowerSnap.docs[0].data() as Record<string, any>) };
+          const found = { id: lowerSnap.docs[0].id, ...(lowerSnap.docs[0].data() as Record<string, any>) };
+          setBoundedCache(userLookupCache, cleanLower, { value: found, expiresAt: now + USER_CACHE_TTL_MS });
+          return found;
         }
 
         const rawTrimmed = rawEmailInput.trim();
@@ -110,9 +139,13 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
             .limit(1)
             .get();
           if (!rawSnap.empty && rawSnap.docs[0].data()?.name) {
-            return { id: rawSnap.docs[0].id, ...(rawSnap.docs[0].data() as Record<string, any>) };
+            const found = { id: rawSnap.docs[0].id, ...(rawSnap.docs[0].data() as Record<string, any>) };
+            setBoundedCache(userLookupCache, cleanLower, { value: found, expiresAt: now + USER_CACHE_TTL_MS });
+            return found;
           }
         }
+
+        setBoundedCache(userLookupCache, cleanLower, { value: null, expiresAt: now + USER_CACHE_TTL_MS });
       } catch (userLookupErr) {
         console.error("Error finding user by email:", userLookupErr);
       }
@@ -144,12 +177,23 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         return res.status(400).json({ success: false, message: "email_thread_id wajib diisi untuk mark_done." });
       }
 
+      const cachedMissingUntil = missingThreadCache.get(threadId);
+      if (cachedMissingUntil && cachedMissingUntil > Date.now()) {
+        return res.status(200).json({
+          success: false,
+          code: "TASK_NOT_FOUND",
+          cached: true,
+          message: `Task dengan email_thread_id ${threadId} belum ditemukan di database.`
+        });
+      }
+
       const existingTaskSnap = await db.collection("tasks")
         .where("email_thread_id", "==", threadId)
         .limit(1)
         .get();
 
       if (existingTaskSnap.empty) {
+        setBoundedCache(missingThreadCache, threadId, Date.now() + MISSING_ENTITY_TTL_MS);
         return res.status(200).json({
           success: false,
           code: "TASK_NOT_FOUND",
@@ -157,10 +201,42 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         });
       }
 
+      missingThreadCache.delete(threadId);
       const taskDoc = existingTaskSnap.docs[0];
       const existingTask = taskDoc.data();
-      const currentStatus = String(existingTask.status || "TODO");
+      const currentStatus = String(existingTask.status || "TODO").toUpperCase();
       const currentAssignee = String(existingTask.assignee || "").trim();
+
+      // Exclude CLOSED tasks from automatic #Done# status update (return success so GAS applies IC-Task-Done label)
+      if (currentStatus === "CLOSED") {
+        return res.status(200).json({
+          success: true,
+          id: taskDoc.id,
+          display_id: existingTask.display_id || "",
+          status: currentStatus,
+          assignee: currentAssignee,
+          updated_status: false,
+          updated_assignee: false,
+          skipped_closed: true,
+          matched_user: null,
+          message: "Task sudah berstatus CLOSED sehingga dikecualikan dari #Done#."
+        });
+      }
+
+      // Skip user lookup when task is already DONE and already has an assignee
+      if (currentStatus === "DONE" && currentAssignee) {
+        return res.status(200).json({
+          success: true,
+          id: taskDoc.id,
+          display_id: existingTask.display_id || "",
+          status: currentStatus,
+          assignee: currentAssignee,
+          updated_status: false,
+          updated_assignee: false,
+          matched_user: null,
+          message: "Task sudah berstatus DONE."
+        });
+      }
 
       const { email: doneEmail, rawEmail: doneRawEmail, displayName: doneDisplayName } = extractEmailAndName(doneByRaw);
       const matchedUser = doneEmail ? await findRegisteredUserByEmail(doneRawEmail || doneEmail) : null;
@@ -219,57 +295,47 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     if (!taskData) {
       return res.status(400).json({ error: "No taskData provided" });
     }
-    
-    // Find division based on requestor
-    let division = "";
-    if (taskData.requestor) {
-      const pastTasks = await db.collection("tasks")
-        .where("requestor", "==", taskData.requestor)
-        .where("division", "!=", "")
-        .limit(1)
-        .get();
-      if (!pastTasks.empty && pastTasks.docs[0].data().division) {
-        division = pastTasks.docs[0].data().division;
+
+    const resolveAuthorName = async (): Promise<string> => {
+      let resolved = taskData.authorName || taskData.authorId || taskData.requestor || "Unknown";
+      try {
+        const rawAuthor = String(taskData.authorId || taskData.authorName || taskData.requestor || "");
+        const { email, rawEmail, displayName } = extractEmailAndName(rawAuthor);
+        if (email) {
+          const matched = await findRegisteredUserByEmail(rawEmail || email);
+          if (matched?.name) {
+            return String(matched.name).trim();
+          }
+        }
+        if (displayName) {
+          resolved = displayName;
+        }
+      } catch (e) {
+        console.error("Error finding user for authorName", e);
       }
-    }
-    
-    let authorName = taskData.authorName || taskData.authorId || taskData.requestor || "Unknown";
-    
-    // Also try to find the user in the database to map their name
-    // authorId might be an email like "Name <email@domain.com>" or just "email@domain.com"
-    try {
-      let searchEmail = taskData.authorId || taskData.authorName || taskData.requestor;
-      if (searchEmail.includes('<') && searchEmail.includes('>')) {
-         const match = searchEmail.match(/<([^>]+)>/);
-         if (match) searchEmail = match[1];
-      }
-      searchEmail = searchEmail.trim();
-      
-      const usersMatch = await db.collection("users")
-        .where("email", "==", searchEmail)
-        .limit(1)
-        .get();
-        
-      if (!usersMatch.empty && usersMatch.docs[0].data().name) {
-         authorName = usersMatch.docs[0].data().name;
-      } else if ((taskData.authorId || "").includes('<')) {
-         // Fallback to the name part of "Name <email>"
-         const namePart = taskData.authorId.split('<')[0].trim();
-         if (namePart) authorName = namePart.replace(/['"]/g, '');
-      }
-    } catch (e) {
-      console.error("Error finding user for authorName", e);
-    }
+      return resolved;
+    };
 
     const debugInfo: any = { 
       received_parent_id: taskData.parent_task_id, 
       parent_id_type: typeof taskData.parent_task_id 
     };
 
-    // Check if this task should be appended as a subtask to an existing task
+    // Check if this task should be appended as a subtask to an existing task (skip division lookup)
     if (taskData.parent_task_id) {
       const parentId = String(taskData.parent_task_id).trim().toUpperCase();
       debugInfo.parsed_parent_id = parentId;
+
+      const cachedMissingParentUntil = missingParentCache.get(parentId);
+      if (cachedMissingParentUntil && cachedMissingParentUntil > Date.now()) {
+        return res.status(200).json({
+          success: false,
+          code: "PARENT_NOT_FOUND",
+          cached: true,
+          message: `Gagal: Parent task ${parentId} tidak ditemukan di database. Pastikan ID Task sudah benar.`,
+          debug: debugInfo
+        });
+      }
       
       try {
         const parentTasks = await db.collection("tasks")
@@ -288,6 +354,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
           const isDuplicate = existingSubtasks.some((st: any) => st.title === taskData.title);
           
           if (!isDuplicate) {
+            const authorName = await resolveAuthorName();
             const newSubtask = {
               id: Math.random().toString(36).substr(2, 9),
               title: taskData.title,
@@ -314,11 +381,14 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
             }
           }
           
+          missingParentCache.delete(parentId);
           return res.status(200).json({ success: true, message: "Added as subtask", id: parentDoc.id, debug: debugInfo });
         } else {
-          // Jika tidak ditemukan, gagalkan secara tegas agar pengguna tahu!
+          // Cache miss to shield Firestore from 1-minute retry loops
+          setBoundedCache(missingParentCache, parentId, Date.now() + MISSING_ENTITY_TTL_MS);
           return res.status(200).json({ 
-            success: false, 
+            success: false,
+            code: "PARENT_NOT_FOUND",
             message: `Gagal: Parent task ${parentId} tidak ditemukan di database. Pastikan ID Task sudah benar.`,
             debug: debugInfo
           });
@@ -405,16 +475,39 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     const normalizedEmailTo = normalizeEmailList(taskData.email_to || taskData.to);
     const normalizedEmailCc = normalizeEmailList(taskData.email_cc || taskData.cc);
 
-    // Duplicate check based on email thread id
+    // Duplicate check based on email thread id BEFORE division/user lookups
     if (normalizedThreadId) {
       const existingInfo = await db.collection("tasks")
         .where("email_thread_id", "==", normalizedThreadId)
         .limit(1)
         .get();
       if (!existingInfo.empty) {
+        missingThreadCache.delete(normalizedThreadId);
         return res.status(200).json({ success: true, message: "Task already created for this email thread.", id: existingInfo.docs[0].id });
       }
     }
+
+    // Lookup division (cached by requestor) only for genuinely new tasks
+    let division = "";
+    const reqKey = String(taskData.requestor || "").trim();
+    if (reqKey) {
+      const cachedDiv = divisionCache.get(reqKey);
+      if (cachedDiv && cachedDiv.expiresAt > Date.now()) {
+        division = cachedDiv.value;
+      } else {
+        const pastTasks = await db.collection("tasks")
+          .where("requestor", "==", reqKey)
+          .where("division", "!=", "")
+          .limit(1)
+          .get();
+        if (!pastTasks.empty && pastTasks.docs[0].data().division) {
+          division = String(pastTasks.docs[0].data().division);
+        }
+        setBoundedCache(divisionCache, reqKey, { value: division, expiresAt: Date.now() + DIVISION_CACHE_TTL_MS });
+      }
+    }
+
+    const authorName = await resolveAuthorName();
 
     // Generate sequence display_id
     const metadataRef = db.collection('metadata').doc('taskSequence');
@@ -459,6 +552,8 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
 
     // Create a task
     const result = await db.collection("tasks").add(newTaskPayload);
+    if (normalizedThreadId) missingThreadCache.delete(normalizedThreadId);
+    missingParentCache.delete(newDisplayId.toUpperCase());
 
     // Log activity
     try {

@@ -42,6 +42,7 @@ import {
   deleteField,
   doc,
   getDoc,
+  limit,
   onSnapshot,
   query,
   runTransaction,
@@ -409,33 +410,35 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
     );
   }, [draft.signers, normalizedMyEmail]);
 
-  // Subscribe to BA presets metadata
+  // Load BA presets once on mount (updated locally on save/delete to avoid keeping an extra live listener)
   useEffect(() => {
-    const unsub = onSnapshot(
-      doc(db, 'metadata', 'ba_presets'),
-      (snap) => {
+    let cancelled = false;
+    getDoc(doc(db, 'metadata', 'ba_presets'))
+      .then((snap) => {
+        if (cancelled) return;
         if (snap.exists()) {
           const data = snap.data();
           setBaPresets(Array.isArray(data?.presets) ? (data.presets as BeritaAcaraPreset[]) : []);
         } else {
           setBaPresets([]);
         }
-      },
-      (err) => {
-        console.warn('Failed to subscribe ba_presets:', err);
-      }
-    );
-    return () => unsub();
+      })
+      .catch((err) => {
+        console.warn('Failed to load ba_presets:', err);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
-  // Subscribe to BA activity logs when viewing/editing a saved BA
+  // Subscribe to BA activity logs when viewing/editing a saved BA (bounded to 50 docs)
   useEffect(() => {
     if (mode !== 'editor' || !draft.id) {
       setBaActivities([]);
       return;
     }
     setLoadingActivities(true);
-    const q = query(collection(db, 'activity_log'), where('task_id', '==', draft.id));
+    const q = query(collection(db, 'activity_log'), where('task_id', '==', draft.id), limit(50));
     const unsub = onSnapshot(
       q,
       (snap) => {
@@ -609,34 +612,45 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
     emailSubjectEditedManually,
   ]);
 
-  // Fetch estimated next sequence number whenever process, subject, or period changes
+  const seqEstimateCacheRef = useRef<Map<string, { nextSeq: number; fetchedAt: number }>>(new Map());
+
+  // Fetch estimated next sequence number (debounced, cached briefly, and skipped for already-numbered BAs)
   useEffect(() => {
     if (mode !== 'editor') return;
-    let cancelled = false;
+    if (draft.sequence_number && draft.sequence_number > 0) return;
 
-    const loadEstimatedSeq = async () => {
+    const seqId = buildBaSequenceDocId(
+      draft.process_name,
+      draft.subject_name,
+      draft.period_year,
+      draft.period_month
+    );
+    const cached = seqEstimateCacheRef.current.get(seqId);
+    if (cached && Date.now() - cached.fetchedAt < 60_000) {
+      setEstimatedNextSeq(cached.nextSeq);
+      return;
+    }
+
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
       try {
-        const seqId = buildBaSequenceDocId(
-          draft.process_name,
-          draft.subject_name,
-          draft.period_year,
-          draft.period_month
-        );
         const snap = await getDoc(doc(db, 'metadata', seqId));
         if (cancelled) return;
         const lastSeq = snap.exists() ? Number(snap.data()?.last_sequence || 0) : 0;
-        setEstimatedNextSeq(lastSeq + 1);
+        const nextSeq = lastSeq + 1;
+        seqEstimateCacheRef.current.set(seqId, { nextSeq, fetchedAt: Date.now() });
+        setEstimatedNextSeq(nextSeq);
       } catch (err) {
         console.error('Gagal membaca estimasi nomor urut BA:', err);
         if (!cancelled) setEstimatedNextSeq(1);
       }
-    };
+    }, 500);
 
-    loadEstimatedSeq();
     return () => {
       cancelled = true;
+      window.clearTimeout(timer);
     };
-  }, [mode, draft.process_name, draft.subject_name, draft.period_year, draft.period_month]);
+  }, [mode, draft.sequence_number, draft.process_name, draft.subject_name, draft.period_year, draft.period_month]);
 
   const effectiveSearch = searchQuery.trim().toLowerCase();
 
@@ -1717,6 +1731,7 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
       ];
 
       await setDoc(doc(db, 'metadata', 'ba_presets'), { presets: merged }, { merge: true });
+      setBaPresets(merged);
       setSelectedPresetId(newPreset.id);
       setSavePresetModalOpen(false);
       toast.success(`Preset "${trimmedName}" disimpan untuk dipakai ulang.`);
@@ -1732,6 +1747,7 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
     try {
       const next = baPresets.filter((p) => p.id !== presetId);
       await setDoc(doc(db, 'metadata', 'ba_presets'), { presets: next }, { merge: true });
+      setBaPresets(next);
       if (selectedPresetId === presetId) setSelectedPresetId('');
       toast.success('Preset dihapus.');
     } catch (err: any) {
@@ -2314,6 +2330,7 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
             );
             return nextVal;
           });
+          seqEstimateCacheRef.current.set(seqDocId, { nextSeq: assignedSeq + 1, fetchedAt: Date.now() });
         } catch (err) {
           handleFirestoreError(err, OperationType.WRITE, `metadata/${seqDocId}`);
         }

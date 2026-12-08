@@ -683,16 +683,21 @@ export default function SettingsView({
                               <div key={key} className="flex items-center justify-between gap-3">
                                 <label className="text-sm text-[var(--text-secondary)]">{label}:</label>
                                 <select 
-                                  value={backupConfig.intervals?.[key as keyof typeof backupConfig.intervals] || backupConfig.intervalMinutes || 15}
+                                  value={
+                                    typeof backupConfig.intervals?.[key as keyof typeof backupConfig.intervals] === 'number'
+                                      ? backupConfig.intervals[key as keyof typeof backupConfig.intervals]
+                                      : (backupConfig.intervalMinutes || 15)
+                                  }
                                   onChange={(e) => updateBackupConfig({ 
                                     ...backupConfig, 
                                     intervals: { 
                                       ...(backupConfig.intervals || { tasks: 15, jadwal: 15, klaim: 15, links: 15 }),
-                                      [key]: parseInt(e.target.value) 
+                                      [key]: parseInt(e.target.value, 10) 
                                     } 
                                   })}
                                   className="bg-[var(--bg-surface)] border border-[var(--border-color)] text-[var(--text-primary)] text-sm rounded-md focus:ring-blue-500 focus:border-blue-500 block px-3 py-1.5"
                                 >
+                                  <option value={0}>Off (Manual only)</option>
                                   <option value={5}>Every 5 minutes</option>
                                   <option value={15}>Every 15 minutes</option>
                                   <option value={30}>Every 30 minutes</option>
@@ -701,6 +706,9 @@ export default function SettingsView({
                               </div>
                             ))}
                           </div>
+                          <p className="text-xs text-[var(--text-muted)] mt-1">
+                            Active auto-backup collections sync via a single live listener on admin sessions (0 extra Firestore reads per interval, and skipped when unchanged). Set unused collections to <strong>Off (Manual only)</strong> to keep them lazy-loaded.
+                          </p>
                         </div>
                       )}
                     </div>

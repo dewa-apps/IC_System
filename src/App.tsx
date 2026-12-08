@@ -1115,6 +1115,8 @@ export default function App() {
 
   const [users, setUsers] = useState<AppUser[]>([]);
   const [currentUserRole, setCurrentUserRole] = useState<'admin' | 'user'>('user');
+  const [isRoleLoaded, setIsRoleLoaded] = useState(false);
+  const [isSettingsLoaded, setIsSettingsLoaded] = useState(false);
   const [notifications, setNotifications] = useState<any[]>([]);
   const [showNotifications, setShowNotifications] = useState(false);
   const [notificationTab, setNotificationTab] = useState<'all' | 'unread' | 'read'>('all');
@@ -1123,6 +1125,11 @@ export default function App() {
   const [systemLogs, setSystemLogs] = useState<ActivityLog[]>([]);
   const [taskLimit, setTaskLimit] = useState(500);
   const [hasMoreTasks, setHasMoreTasks] = useState(false);
+  const hasMoreTasksRef = useRef(false);
+  const hasMoreLinksRef = useRef(false);
+  const hasMoreJadwalRef = useRef(false);
+  const hasMoreKlaimRef = useRef(false);
+  const lastBackupPayloadHashRef = useRef<Record<string, string>>({});
   const [columns, setColumns] = useState<{ id: TaskStatus; label: string }[]>([
     { id: 'TODO', label: 'To Do' },
     { id: 'IN_PROGRESS', label: 'In Progress' },
@@ -1166,6 +1173,10 @@ export default function App() {
     templates: false,
     signature: false,
   });
+  const activatedModulesRef = useRef(activatedModules);
+  useEffect(() => {
+    activatedModulesRef.current = activatedModules;
+  }, [activatedModules]);
   const [pendingOpenBaId, setPendingOpenBaId] = useState<string | null>(null);
   const [pendingBaPrefill, setPendingBaPrefill] = useState<BeritaAcaraPrefillData | null>(null);
   const [dataWarehouse, setDataWarehouse] = useState<any[]>([]);
@@ -1636,9 +1647,29 @@ export default function App() {
 
   const myNameInDb = users.find(u => u.email === currentUserEmail)?.name || currentUserName;
 
+  const getBackupIntervalMinutes = (config: BackupConfig, type: 'tasks' | 'jadwal' | 'klaim' | 'links'): number => {
+    const val = config.intervals?.[type];
+    if (typeof val === 'number') return val; // 0 = explicitly disabled (manual only)
+    return config.intervalMinutes || 15;
+  };
+
+  const isAdminAutoBackup = isRoleLoaded && isSettingsLoaded && currentUserRole === 'admin' && Boolean(backupConfig.enabled);
+  const shouldAutoBackupTasks = isAdminAutoBackup && getBackupIntervalMinutes(backupConfig, 'tasks') > 0;
+  const shouldAutoBackupLinks = isAdminAutoBackup && getBackupIntervalMinutes(backupConfig, 'links') > 0;
+  const shouldAutoBackupJadwal = isAdminAutoBackup && getBackupIntervalMinutes(backupConfig, 'jadwal') > 0;
+  const shouldAutoBackupKlaim = isAdminAutoBackup && getBackupIntervalMinutes(backupConfig, 'klaim') > 0;
+  const effectiveTaskLimit = shouldAutoBackupTasks ? Math.max(taskLimit, 5000) : taskLimit;
+
   // Reset lazy-loaded module flags on logout / account switch
   useEffect(() => {
+    lastBackupPayloadHashRef.current = {};
     if (!currentUserUid) {
+      setIsRoleLoaded(false);
+      setIsSettingsLoaded(false);
+      hasMoreTasksRef.current = false;
+      hasMoreLinksRef.current = false;
+      hasMoreJadwalRef.current = false;
+      hasMoreKlaimRef.current = false;
       setActivatedModules({
         links: false,
         jadwal: false,
@@ -1658,6 +1689,7 @@ export default function App() {
 
     // One-time fetch for metadata/settings (updated locally via updateBackupConfig)
     let cancelled = false;
+    setIsSettingsLoaded(false);
     getDoc(doc(db, 'metadata', 'settings'))
       .then((docSnap) => {
         if (cancelled || !docSnap.exists()) return;
@@ -1666,14 +1698,19 @@ export default function App() {
           setBackupConfig(data.backup);
         }
       })
-      .catch((err) => console.warn('Failed to fetch metadata settings:', err));
+      .catch((err) => console.warn('Failed to fetch metadata settings:', err))
+      .finally(() => {
+        if (!cancelled) setIsSettingsLoaded(true);
+      });
 
     return () => {
       cancelled = true;
     };
   }, [currentUserUid]);
 
-  // Activate heavy Firestore collections lazily only when the user visits their view / opens modal
+  // Activate heavy Firestore collections lazily only when the user visits their view / opens modal,
+  // OR when an admin has automated Google Sheets backup enabled for that specific collection
+  // (keeps a single live onSnapshot in memory so periodic backups cost 0 extra Firestore reads).
   useEffect(() => {
     if (!currentUserUid) return;
     setActivatedModules((prev) => {
@@ -1684,9 +1721,9 @@ export default function App() {
           next[key] = true;
         }
       };
-      if (currentView === 'data-list-link') enable('links');
-      if (currentView === 'data-list-jadwal') enable('jadwal');
-      if (currentView === 'data-list-klaim') enable('klaim');
+      if (currentView === 'data-list-link' || shouldAutoBackupLinks) enable('links');
+      if (currentView === 'data-list-jadwal' || shouldAutoBackupJadwal) enable('jadwal');
+      if (currentView === 'data-list-klaim' || shouldAutoBackupKlaim) enable('klaim');
       if (currentView === 'berita-acara' || pendingOpenBaId || pendingBaPrefill) {
         enable('beritaAcara');
         enable('klaim');
@@ -1703,7 +1740,17 @@ export default function App() {
       }
       return next;
     });
-  }, [currentUserUid, currentView, isModalOpen, editingTask, pendingOpenBaId, pendingBaPrefill]);
+  }, [
+    currentUserUid,
+    currentView,
+    isModalOpen,
+    editingTask,
+    pendingOpenBaId,
+    pendingBaPrefill,
+    shouldAutoBackupLinks,
+    shouldAutoBackupJadwal,
+    shouldAutoBackupKlaim,
+  ]);
 
   // Subscribe to global Audit Log only when an admin opens the Audit Log view
   useEffect(() => {
@@ -1790,18 +1837,26 @@ export default function App() {
     return tmp.textContent || tmp.innerText || '';
   };
 
-  const performBackupToSheets = async (target: 'all' | 'tasks' | 'links' | 'jadwal' | 'klaim' = 'all') => {
+  const performBackupToSheets = async (
+    target: 'all' | 'tasks' | 'links' | 'jadwal' | 'klaim' = 'all',
+    options: { forceFullFetch?: boolean } = {}
+  ) => {
+    const forceFullFetch = Boolean(options.forceFullFetch);
     try {
-      console.log(`Running automatic backup for ${target}...`);
-      
-      // helper function to send all items
-      const sendAll = async (items: any[], action: string, sheetNameKey: string, sheetNameVal: string | undefined, listKey: string) => {
+      // helper function to send all items (with change-detection skip for automatic intervals)
+      const sendAll = async (
+        cacheKey: 'tasks' | 'links' | 'jadwal' | 'klaim',
+        items: any[],
+        action: string,
+        sheetNameKey: string,
+        sheetNameVal: string | undefined,
+        listKey: string
+      ) => {
         if (!items || items.length === 0) return;
-        console.log(`Starting backup for ${action} - Total items: ${items.length}`);
-        
-        // Debugging the first item to ensure fields are populated
-        if (items.length > 0) {
-          console.log(`Sample item for ${action}:`, items[0]);
+
+        const serializedItems = JSON.stringify(items);
+        if (!forceFullFetch && lastBackupPayloadHashRef.current[cacheKey] === serializedItems) {
+          return;
         }
 
         const payload: any = {
@@ -1824,86 +1879,135 @@ export default function App() {
           console.warn(`Failed to send backup for ${action}. ${errTxt}`);
           throw new Error(`Backup failed for ${action}`);
         }
-        console.log(`Finished backup for ${action}`);
+        lastBackupPayloadHashRef.current[cacheKey] = serializedItems;
       };
 
       if (target === 'all' || target === 'tasks') {
-        const minimalTasks = tasksRef.current.map(item => ({
-          id: item.id,
-          display_id: item.display_id,
-          title: item.title,
-          description: stripHtml(item.description).slice(0, 100),
-          status: item.status,
-          assignee: item.assignee,
-          requestor: item.requestor,
-          division: item.division,
-          brand: item.brand,
-          category: item.category,
-          due_date: item.due_date,
-          updated_at: item.updated_at,
-          created_at: item.created_at,
-          priority: item.priority,
-          request_date: item.request_date,
-          authorName: item.authorName
-        }));
-        await sendAll(minimalTasks, 'backupToSheets', '', undefined, 'tasks');
+        let sourceTasks: Task[] = tasksRef.current;
+        if (forceFullFetch) {
+          if (hasMoreTasksRef.current || sourceTasks.length === 0) {
+            const snap = await getDocs(query(collection(db, 'tasks'), orderBy('created_at', 'desc')));
+            sourceTasks = snap.docs.map(formatDoc) as Task[];
+          }
+        } else if (hasMoreTasksRef.current) {
+          console.warn('Skipping automatic tasks backup because loaded task list is truncated.');
+          sourceTasks = [];
+        }
+
+        if (sourceTasks.length > 0) {
+          const minimalTasks = sourceTasks.map(item => ({
+            id: item.id,
+            display_id: item.display_id,
+            title: item.title,
+            description: stripHtml(item.description).slice(0, 100),
+            status: item.status,
+            assignee: item.assignee,
+            requestor: item.requestor,
+            division: item.division,
+            brand: item.brand,
+            category: item.category,
+            due_date: item.due_date,
+            updated_at: item.updated_at,
+            created_at: item.created_at,
+            priority: item.priority,
+            request_date: item.request_date,
+            authorName: item.authorName
+          }));
+          await sendAll('tasks', minimalTasks, 'backupToSheets', '', undefined, 'tasks');
+        }
       }
       
-      if ((target === 'all' || target === 'links') && dataLinksRef.current.length > 0) {
-        const minimalLinks = dataLinksRef.current.map((item: any) => ({
-          id: item.id,
-          display_id: item.display_id,
-          category: item.category,
-          link_name: item.link_name,
-          link_url: item.link_url,
-          description: item.description,
-          note: item.note
-        }));
-        await sendAll(minimalLinks, 'backupDataListLinksToSheets', 'sheetName', 'LINK', 'links');
+      if (target === 'all' || target === 'links') {
+        let sourceLinks: DataListLink[] = dataLinksRef.current;
+        if (forceFullFetch) {
+          if (!activatedModulesRef.current.links || hasMoreLinksRef.current) {
+            const snap = await getDocs(collection(db, 'data_list_link'));
+            sourceLinks = snap.docs.map(d => ({ id: d.id, ...d.data() })) as DataListLink[];
+          }
+        } else if (!activatedModulesRef.current.links || hasMoreLinksRef.current) {
+          sourceLinks = [];
+        }
+
+        if (sourceLinks.length > 0) {
+          const minimalLinks = sourceLinks.map((item: any) => ({
+            id: item.id,
+            display_id: item.display_id,
+            category: item.category,
+            link_name: item.link_name,
+            link_url: item.link_url,
+            description: item.description,
+            note: item.note
+          }));
+          await sendAll('links', minimalLinks, 'backupDataListLinksToSheets', 'sheetName', 'LINK', 'links');
+        }
       }
 
-      if ((target === 'all' || target === 'jadwal') && dataJadwalRef.current.length > 0) {
-        const minimalJadwal = dataJadwalRef.current.map(item => ({
-          id: item.id,
-          display_id: item.display_id,
-          date: item.date,
-          type: item.type,
-          category: item.category,
-          wh_code: item.wh_code,
-          wh_name: item.wh_name,
-          wh_partner: item.wh_partner,
-          remark: stripHtml(item.remark).slice(0, 100),
-          subject_email: item.subject_email,
-          status_btb_wh: item.status_btb_wh,
-          subject_email_btb_brand: item.subject_email_btb_brand,
-          status_btb_brand: item.status_btb_brand
-        }));
-        await sendAll(minimalJadwal, 'backupDataListJadwalToSheets', 'sheetName', 'JADWAL', 'jadwal');
+      if (target === 'all' || target === 'jadwal') {
+        let sourceJadwal: DataListJadwal[] = dataJadwalRef.current;
+        if (forceFullFetch) {
+          if (!activatedModulesRef.current.jadwal || hasMoreJadwalRef.current) {
+            const snap = await getDocs(collection(db, 'data_list_jadwal'));
+            sourceJadwal = snap.docs.map(d => ({ id: d.id, ...d.data() })) as DataListJadwal[];
+          }
+        } else if (!activatedModulesRef.current.jadwal || hasMoreJadwalRef.current) {
+          sourceJadwal = [];
+        }
+
+        if (sourceJadwal.length > 0) {
+          const minimalJadwal = sourceJadwal.map(item => ({
+            id: item.id,
+            display_id: item.display_id,
+            date: item.date,
+            type: item.type,
+            category: item.category,
+            wh_code: item.wh_code,
+            wh_name: item.wh_name,
+            wh_partner: item.wh_partner,
+            remark: stripHtml(item.remark).slice(0, 100),
+            subject_email: item.subject_email,
+            status_btb_wh: item.status_btb_wh,
+            subject_email_btb_brand: item.subject_email_btb_brand,
+            status_btb_brand: item.status_btb_brand
+          }));
+          await sendAll('jadwal', minimalJadwal, 'backupDataListJadwalToSheets', 'sheetName', 'JADWAL', 'jadwal');
+        }
       }
 
-      if ((target === 'all' || target === 'klaim') && dataKlaimRef.current.length > 0) {
-        const minimalKlaim = dataKlaimRef.current.map(item => ({
-          id: item.id,
-          display_id: item.display_id,
-          claim_type: item.claim_type,
-          invoice_date: item.invoice_date,
-          invoice_no: item.invoice_no,
-          description: stripHtml(item.description).slice(0, 100),
-          subject_email: item.subject_email,
-          link_data: item.link_data,
-          whp_name: item.whp_name,
-          partner: item.partner,
-          claim_value: item.claim_value,
-          tax: item.tax,
-          due: item.due,
-          success_claim: item.success_claim,
-          percent_success: item.percent_success,
-          subsidiary: item.subsidiary,
-          status: item.status,
-          remark: stripHtml(item.remark).slice(0, 100),
-          note: item.note ? stripHtml(item.note).slice(0, 100) : ''
-        }));
-        await sendAll(minimalKlaim, 'backupDataListKlaimToSheets', 'sheetName', 'KLAIM', 'klaim');
+      if (target === 'all' || target === 'klaim') {
+        let sourceKlaim: DataListKlaim[] = dataKlaimRef.current;
+        if (forceFullFetch) {
+          if (!activatedModulesRef.current.klaim || hasMoreKlaimRef.current) {
+            const snap = await getDocs(collection(db, 'data_list_klaim'));
+            sourceKlaim = snap.docs.map(d => ({ id: d.id, ...d.data() })) as DataListKlaim[];
+          }
+        } else if (!activatedModulesRef.current.klaim || hasMoreKlaimRef.current) {
+          sourceKlaim = [];
+        }
+
+        if (sourceKlaim.length > 0) {
+          const minimalKlaim = sourceKlaim.map(item => ({
+            id: item.id,
+            display_id: item.display_id,
+            claim_type: item.claim_type,
+            invoice_date: item.invoice_date,
+            invoice_no: item.invoice_no,
+            description: stripHtml(item.description).slice(0, 100),
+            subject_email: item.subject_email,
+            link_data: item.link_data,
+            whp_name: item.whp_name,
+            partner: item.partner,
+            claim_value: item.claim_value,
+            tax: item.tax,
+            due: item.due,
+            success_claim: item.success_claim,
+            percent_success: item.percent_success,
+            subsidiary: item.subsidiary,
+            status: item.status,
+            remark: stripHtml(item.remark).slice(0, 100),
+            note: item.note ? stripHtml(item.note).slice(0, 100) : ''
+          }));
+          await sendAll('klaim', minimalKlaim, 'backupDataListKlaimToSheets', 'sheetName', 'KLAIM', 'klaim');
+        }
       }
     } catch (err) {
       console.warn('Auto backup failed', err);
@@ -1917,38 +2021,27 @@ export default function App() {
   });
 
   useEffect(() => {
-    if (!backupConfig.enabled || currentUserRole !== 'admin') return;
+    if (!isAdminAutoBackup) return;
 
-    const getInterval = (type: 'tasks' | 'jadwal' | 'klaim' | 'links') => {
-      if (backupConfig.intervals && backupConfig.intervals[type]) {
-        return backupConfig.intervals[type] * 60 * 1000;
-      }
-      return (backupConfig.intervalMinutes || 15) * 60 * 1000;
+    const timerIds: ReturnType<typeof setInterval>[] = [];
+    const schedule = (type: 'tasks' | 'links' | 'jadwal' | 'klaim') => {
+      const minutes = getBackupIntervalMinutes(backupConfig, type);
+      if (minutes <= 0) return;
+      const id = setInterval(async () => {
+        try { await performBackupToSheetsRef.current(type); } catch (e) {}
+      }, minutes * 60 * 1000);
+      timerIds.push(id);
     };
 
-    const taskIntervalId = setInterval(async () => {
-      try { await performBackupToSheetsRef.current('tasks'); } catch (e) {}
-    }, getInterval('tasks'));
-
-    const linksIntervalId = setInterval(async () => {
-      try { await performBackupToSheetsRef.current('links'); } catch (e) {}
-    }, getInterval('links'));
-
-    const jadwalIntervalId = setInterval(async () => {
-      try { await performBackupToSheetsRef.current('jadwal'); } catch (e) {}
-    }, getInterval('jadwal'));
-
-    const klaimIntervalId = setInterval(async () => {
-      try { await performBackupToSheetsRef.current('klaim'); } catch (e) {}
-    }, getInterval('klaim'));
+    schedule('tasks');
+    schedule('links');
+    schedule('jadwal');
+    schedule('klaim');
 
     return () => {
-      clearInterval(taskIntervalId);
-      clearInterval(linksIntervalId);
-      clearInterval(jadwalIntervalId);
-      clearInterval(klaimIntervalId);
+      timerIds.forEach(clearInterval);
     };
-  }, [backupConfig, currentUserRole]);
+  }, [backupConfig, isAdminAutoBackup]);
 
   // Helper to parse any timestamp representation (Timestamp, Date, string, millis) to epoch milliseconds
   const parseNotificationTime = (val: any): number => {
@@ -2592,6 +2685,7 @@ export default function App() {
 
   useEffect(() => {
     if (!currentUserUid) return;
+    setIsRoleLoaded(false);
     
     const unsubscribe = onSnapshot(query(collection(db, 'users'), limit(200)), async (snapshot) => {
       const data = snapshot.docs.map(formatDoc) as AppUser[];
@@ -2622,6 +2716,10 @@ export default function App() {
           setIsAccessDenied(true);
         }
       }
+      setIsRoleLoaded(true);
+    }, (error) => {
+      console.error('Failed to fetch users:', error);
+      setIsRoleLoaded(true);
     });
 
     return () => unsubscribe();
@@ -2632,19 +2730,21 @@ export default function App() {
   };
 
   useEffect(() => {
-    if (!currentUserUid) return;
+    if (!currentUserUid || !isRoleLoaded || !isSettingsLoaded) return;
     
     setLoading(true);
     const q = query(
       collection(db, 'tasks'), 
       orderBy('created_at', 'desc'), 
-      limit(taskLimit)
+      limit(effectiveTaskLimit)
     );
 
     const unsubscribe = onSnapshot(q, (snapshot) => {
       const data = snapshot.docs.map(formatDoc);
+      const isTruncated = data.length >= effectiveTaskLimit;
+      hasMoreTasksRef.current = isTruncated;
       setTasks(data);
-      setHasMoreTasks(data.length >= taskLimit);
+      setHasMoreTasks(isTruncated);
       setLoading(false);
     }, (error) => {
       console.error('Failed to fetch tasks:', error);
@@ -2652,7 +2752,7 @@ export default function App() {
     });
 
     return () => unsubscribe();
-  }, [currentUserUid, taskLimit]);
+  }, [currentUserUid, isRoleLoaded, isSettingsLoaded, effectiveTaskLimit]);
 
   const fetchMetadataOptions = async () => {
     // Placeholder
@@ -2708,35 +2808,41 @@ export default function App() {
     };
   }, [currentUserUid]);
 
-  // Lazy listener: Data List Link (only subscribed once user visits Links, Audit, or opens AI chat)
+  // Lazy listener: Data List Link (only subscribed once user visits Links, Audit, AI chat, or admin has Links auto-backup active)
   useEffect(() => {
-    if (!currentUserUid || !activatedModules.links) return;
-    const unsubscribe = onSnapshot(query(collection(db, 'data_list_link'), limit(1000)), (snapshot) => {
+    if (!currentUserUid || !activatedModules.links || !isRoleLoaded || !isSettingsLoaded) return;
+    const linksLimit = shouldAutoBackupLinks ? 5000 : 1000;
+    const unsubscribe = onSnapshot(query(collection(db, 'data_list_link'), limit(linksLimit)), (snapshot) => {
       const links = snapshot.docs.map(d => ({ id: d.id, ...d.data() })) as DataListLink[];
+      hasMoreLinksRef.current = links.length >= linksLimit;
       setDataLinks(links);
     });
     return () => unsubscribe();
-  }, [currentUserUid, activatedModules.links]);
+  }, [currentUserUid, activatedModules.links, isRoleLoaded, isSettingsLoaded, shouldAutoBackupLinks]);
 
   // Lazy listener: Data List Jadwal
   useEffect(() => {
-    if (!currentUserUid || !activatedModules.jadwal) return;
-    const unsubscribe = onSnapshot(query(collection(db, 'data_list_jadwal'), limit(1000)), (snapshot) => {
+    if (!currentUserUid || !activatedModules.jadwal || !isRoleLoaded || !isSettingsLoaded) return;
+    const jadwalLimit = shouldAutoBackupJadwal ? 5000 : 1000;
+    const unsubscribe = onSnapshot(query(collection(db, 'data_list_jadwal'), limit(jadwalLimit)), (snapshot) => {
       const jadwal = snapshot.docs.map(d => ({ id: d.id, ...d.data() })) as DataListJadwal[];
+      hasMoreJadwalRef.current = jadwal.length >= jadwalLimit;
       setDataJadwal(jadwal);
     });
     return () => unsubscribe();
-  }, [currentUserUid, activatedModules.jadwal]);
+  }, [currentUserUid, activatedModules.jadwal, isRoleLoaded, isSettingsLoaded, shouldAutoBackupJadwal]);
 
   // Lazy listener: Data List Klaim
   useEffect(() => {
-    if (!currentUserUid || !activatedModules.klaim) return;
-    const unsubscribe = onSnapshot(query(collection(db, 'data_list_klaim'), limit(1000)), (snapshot) => {
+    if (!currentUserUid || !activatedModules.klaim || !isRoleLoaded || !isSettingsLoaded) return;
+    const klaimLimit = shouldAutoBackupKlaim ? 5000 : 1000;
+    const unsubscribe = onSnapshot(query(collection(db, 'data_list_klaim'), limit(klaimLimit)), (snapshot) => {
       const klaim = snapshot.docs.map(d => ({ id: d.id, ...d.data() })) as DataListKlaim[];
+      hasMoreKlaimRef.current = klaim.length >= klaimLimit;
       setDataKlaim(klaim);
     });
     return () => unsubscribe();
-  }, [currentUserUid, activatedModules.klaim]);
+  }, [currentUserUid, activatedModules.klaim, isRoleLoaded, isSettingsLoaded, shouldAutoBackupKlaim]);
 
   // Lazy listener: Berita Acara (latest 100 lightweight parent docs; heavy base64 media loaded on-demand from subcollection)
   useEffect(() => {
@@ -4120,7 +4226,7 @@ export default function App() {
                             setIsToolsMenuOpen(false);
                             const toastId = toast.loading('Backing up data to Google Sheets...');
                             try {
-                              await performBackupToSheets();
+                              await performBackupToSheets('all', { forceFullFetch: true });
                               toast.success('Backup to Google Sheets completed successfully!', { id: toastId });
                             } catch (error) {
                               console.error(error);
@@ -4443,7 +4549,7 @@ export default function App() {
         {hasMoreTasks && (
           <div className="flex justify-center mt-8 pb-8">
             <button
-              onClick={() => setTaskLimit(prev => prev + 500)}
+              onClick={() => setTaskLimit(prev => Math.max(prev, effectiveTaskLimit) + 500)}
               className="px-6 py-2 bg-[var(--bg-secondary)] border border-[var(--border-color)] text-[var(--text-primary)] rounded-full text-sm font-medium hover:bg-[var(--bg-surface)] hover:text-[var(--accent-color)] transition-colors shadow-sm flex items-center gap-2"
             >
               Load More Tasks (+500)

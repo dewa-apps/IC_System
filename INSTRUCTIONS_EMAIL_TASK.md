@@ -57,6 +57,7 @@ function processEmailTasks() {
 
   var MAX_RETRIES = 3;
   var MAX_THREADS_PER_RUN = 20;
+  var MAX_SEARCH_THREADS = 50;
 
   // URL untuk endpoint webhook di server kita
   // Karena script dijalankan dari luar (Apps Script), Anda harus menggunakan URL public (misalnya Vercel Anda).
@@ -65,14 +66,25 @@ function processEmailTasks() {
   var secretKey = "SIRCLO_INVENTORY_SECRET_TASK";
 
   // Cari thread yang ditujukan ke grup, ada #task# atau #parent_task# dan BELUM dilabeli
-  // Ini termasuk email di Kotak Masuk (Inbox) maupun Terkirim (Sent)
+  // Catatan: Gmail Search mengabaikan simbol '#', sehingga hasil search masih bisa mengandung kata biasa "task"
+  // (termasuk dari isi lampiran PDF/Excel). Validasi regex ketat dilakukan di bawah.
   var query = 'to:inventorycontrol@sirclo.com ("#task#" OR "#parent_task#") -label:' + labelName + ' -label:' + errorLabelName;
-  var threads = GmailApp.search(query, 0, MAX_THREADS_PER_RUN);
+  var threads = GmailApp.search(query, 0, MAX_SEARCH_THREADS);
   var candidateDoneThreads = [];
   var candidateDoneMap = {};
+  var processedCreateCount = 0;
   
   for (var i = 0; i < threads.length; i++) {
+    if (processedCreateCount >= MAX_THREADS_PER_RUN) {
+      break;
+    }
+
     var thread = threads[i];
+    var threadSig = getThreadSignature(thread);
+    if (isThreadScannedWithoutTag("create", thread.getId(), threadSig)) {
+      continue;
+    }
+
     var messages = thread.getMessages();
     var firstMessage = messages[0];
     
@@ -99,10 +111,14 @@ function processEmailTasks() {
     }
     
     if (!taskMessage) {
-      // Jika tidak ketemu textnya tapi masuk query, tandai saja agar tidak terus di-loop
-      thread.addLabel(processedLabel);
+      // JANGAN beri label IC-Task-Created jika memang belum ada #task#/#parent_task# valid
+      // (misal Gmail hanya mencocokkan kata biasa "task" di body atau lampiran).
+      // Simpan signature thread di cache agar tidak dibaca ulang sampai ada balasan baru.
+      markThreadScannedWithoutTag("create", thread.getId(), threadSig);
       continue;
     }
+
+    processedCreateCount++;
     
     // Tentukan pesan target yang merupakan request aslinya
     // (Berdasarkan tombol "Reply" yang ditekan Reva / In-Reply-To header)
@@ -246,6 +262,7 @@ function processEmailTasks() {
            // Tandai dengan label agar script tidak mengeksekusinya lagi di siklus berikutnya
            thread.addLabel(processedLabel);
            clearThreadRetryCount("create", thread.getId());
+           clearThreadScannedWithoutTag("create", thread.getId());
            if (!candidateDoneMap[thread.getId()] && threadHasDoneHashtag(messages)) {
              candidateDoneMap[thread.getId()] = true;
              candidateDoneThreads.push(thread);
@@ -268,14 +285,17 @@ function processEmailTasks() {
   }
 
   // Jalankan pengecekan #Done# pada thread yang sudah punya #task# / IC-Task-Created
-  processDoneEmailTasks(webhookUrl, secretKey, labelName, doneLabelName, doneLabel, errorLabelName, errorLabel, MAX_RETRIES, MAX_THREADS_PER_RUN, candidateDoneThreads);
+  processDoneEmailTasks(webhookUrl, secretKey, labelName, doneLabelName, doneLabel, errorLabelName, errorLabel, MAX_RETRIES, MAX_THREADS_PER_RUN, MAX_SEARCH_THREADS, candidateDoneThreads);
 }
 
-function processDoneEmailTasks(webhookUrl, secretKey, createdLabelName, doneLabelName, doneLabel, errorLabelName, errorLabel, maxRetries, maxThreadsPerRun, candidateDoneThreads) {
+function processDoneEmailTasks(webhookUrl, secretKey, createdLabelName, doneLabelName, doneLabel, errorLabelName, errorLabel, maxRetries, maxThreadsPerRun, maxSearchThreads, candidateDoneThreads) {
+  // Catatan: Gmail Search mengabaikan simbol '#', sehingga "#done#" bisa menjaring kata "done"
+  // di isi email, kutipan, maupun lampiran (.xlsx/.pdf). Validasi regex ketat #done# dilakukan di bawah.
   var doneQuery = '(label:' + createdLabelName + ' OR (to:inventorycontrol@sirclo.com "#task#")) "#done#" -label:' + doneLabelName + ' -label:' + errorLabelName;
-  var searchThreads = GmailApp.search(doneQuery, 0, maxThreadsPerRun);
+  var searchThreads = GmailApp.search(doneQuery, 0, maxSearchThreads || 50);
   var seenThreadIds = {};
   var allThreads = [];
+  var processedDoneCount = 0;
 
   for (var c = 0; c < candidateDoneThreads.length; c++) {
     var cThread = candidateDoneThreads[c];
@@ -296,23 +316,36 @@ function processDoneEmailTasks(webhookUrl, secretKey, createdLabelName, doneLabe
   }
 
   for (var i = 0; i < allThreads.length; i++) {
+    if (processedDoneCount >= maxThreadsPerRun) {
+      break;
+    }
+
     var thread = allThreads[i];
     if (threadHasLabelName(thread, doneLabelName) || threadHasLabelName(thread, errorLabelName)) {
+      continue;
+    }
+
+    var doneThreadSig = getThreadSignature(thread);
+    if (isThreadScannedWithoutTag("done", thread.getId(), doneThreadSig)) {
       continue;
     }
 
     var messages = thread.getMessages();
     var hasCreatedOrTask = threadHasLabelName(thread, createdLabelName) || threadHasTaskHashtag(messages);
     if (!hasCreatedOrTask) {
+      markThreadScannedWithoutTag("done", thread.getId(), doneThreadSig);
       continue;
     }
 
     var doneMessage = findFirstDoneMessage(messages);
     if (!doneMessage) {
-      // Jika #Done# hanya ada di teks kutipan yang tidak valid, tandai agar tidak di-loop terus
-      thread.addLabel(doneLabel);
+      // JANGAN beri label IC-Task-Done jika memang belum ada hashtag #done# asli!
+      // Simpan signature thread di cache agar tidak dibaca ulang sampai ada balasan email baru.
+      markThreadScannedWithoutTag("done", thread.getId(), doneThreadSig);
       continue;
     }
+
+    processedDoneCount++;
 
     var payload = {
       secret: secretKey,
@@ -337,6 +370,7 @@ function processDoneEmailTasks(webhookUrl, secretKey, createdLabelName, doneLabe
           Logger.log("Sukses proses #Done# task: " + (result.display_id || result.id) + (result.skipped_closed ? " (status CLOSED dilewati)" : ""));
           thread.addLabel(doneLabel);
           clearThreadRetryCount("done", thread.getId());
+          clearThreadScannedWithoutTag("done", thread.getId());
         } else {
           Logger.log("Belum bisa mark DONE (" + thread.getId() + "): " + result.message);
           // Jangan hitung retry saat respons berasal dari cache sementara hanya jika belum pernah dicoba
@@ -376,6 +410,41 @@ function incrementThreadRetryCount(scope, threadId) {
 function clearThreadRetryCount(scope, threadId) {
   try {
     PropertiesService.getScriptProperties().deleteProperty(getRetryPropKey(scope, threadId));
+  } catch (e) {}
+}
+
+function getThreadSignature(thread) {
+  try {
+    return String(thread.getLastMessageDate().getTime()) + "_" + String(thread.getMessageCount());
+  } catch (e) {
+    return "";
+  }
+}
+
+function getNoTagCacheKey(scope, threadId) {
+  return "ic_notag_" + scope + "_" + threadId;
+}
+
+function isThreadScannedWithoutTag(scope, threadId, signature) {
+  if (!signature) return false;
+  try {
+    return CacheService.getScriptCache().get(getNoTagCacheKey(scope, threadId)) === signature;
+  } catch (e) {
+    return false;
+  }
+}
+
+function markThreadScannedWithoutTag(scope, threadId, signature) {
+  if (!signature) return;
+  try {
+    // Cache maksimal 6 jam (21600 detik); otomatis batal jika ada pesan baru karena signature berubah
+    CacheService.getScriptCache().put(getNoTagCacheKey(scope, threadId), signature, 21600);
+  } catch (e) {}
+}
+
+function clearThreadScannedWithoutTag(scope, threadId) {
+  try {
+    CacheService.getScriptCache().remove(getNoTagCacheKey(scope, threadId));
   } catch (e) {}
 }
 function extractNameFromEmail(senderStr) {

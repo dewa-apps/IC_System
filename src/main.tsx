@@ -3,7 +3,7 @@ import {createRoot} from 'react-dom/client';
 import { Toaster } from 'react-hot-toast';
 import App from './App.tsx';
 import './index.css';
-import { auth, signInWithGoogle } from './firebase';
+import { auth, isFirebaseConfigured, signInWithGoogle } from './firebase';
 import { onAuthStateChanged, User } from 'firebase/auth';
 
 function Root() {
@@ -24,6 +24,11 @@ function Root() {
   }, []);
 
   useEffect(() => {
+    if (!isFirebaseConfigured || !auth) {
+      setAuthError('Firebase configuration is missing (firebase-applet-config.json). Please restore it or reconnect Firebase to sign in.');
+      setLoading(false);
+      return;
+    }
     const unsubscribe = onAuthStateChanged(auth, (user) => {
       setUser(user);
       setLoading(false);

@@ -1,11 +1,12 @@
 /// <reference types="vite/client" />
 import { initializeApp } from 'firebase/app';
-import { getAuth, GoogleAuthProvider, signInWithPopup, signOut } from 'firebase/auth';
-import { initializeFirestore, persistentLocalCache, persistentMultipleTabManager, getDocFromServer, doc } from 'firebase/firestore';
-// @ts-ignore
-import firebaseAppletConfig from '../firebase-applet-config.json';
+import { getAuth, type Auth, GoogleAuthProvider, signInWithPopup, signOut } from 'firebase/auth';
+import { initializeFirestore, type Firestore, persistentLocalCache, persistentMultipleTabManager, getDocFromServer, doc } from 'firebase/firestore';
 
-const config: any = typeof firebaseAppletConfig !== 'undefined' ? firebaseAppletConfig : {};
+declare const __FIREBASE_CONFIG__: Record<string, any> | undefined;
+
+const config: Record<string, any> =
+  typeof __FIREBASE_CONFIG__ !== 'undefined' && __FIREBASE_CONFIG__ ? __FIREBASE_CONFIG__ : {};
 
 const firebaseConfig = {
   apiKey: import.meta.env.VITE_FIREBASE_API_KEY || config.apiKey,
@@ -17,28 +18,40 @@ const firebaseConfig = {
   firestoreDatabaseId: import.meta.env.VITE_FIREBASE_DATABASE_ID || config.firestoreDatabaseId || '(default)'
 };
 
-// Initialize Firebase SDK
-const app = initializeApp(firebaseConfig);
+export const isFirebaseConfigured = Boolean(firebaseConfig.apiKey && firebaseConfig.projectId);
 
-// Initialize Firestore with persistent caching to reduce read operations
-export const db = initializeFirestore(app, {
-  localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() })
-}, firebaseConfig.firestoreDatabaseId);
+let dbInstance: Firestore | null = null;
+let authInstance: Auth | null = null;
 
-export const auth = getAuth(app);
+if (isFirebaseConfigured) {
+  // Initialize Firebase SDK
+  const app = initializeApp(firebaseConfig);
+
+  // Initialize Firestore with persistent caching to reduce read operations
+  dbInstance = initializeFirestore(app, {
+    localCache: persistentLocalCache({ tabManager: persistentMultipleTabManager() })
+  }, firebaseConfig.firestoreDatabaseId);
+
+  authInstance = getAuth(app);
+} else {
+  console.warn('Firebase configuration is missing (firebase-applet-config.json not found or empty).');
+}
+
+export const db = dbInstance as unknown as Firestore;
+export const auth = authInstance as unknown as Auth;
 export const googleProvider = new GoogleAuthProvider();
 
 export const signInWithGoogle = async () => {
-  try {
-    await signInWithPopup(auth, googleProvider);
-  } catch (error) {
-    console.error("Error signing in with Google", error);
+  if (!isFirebaseConfigured || !authInstance) {
+    throw new Error('Firebase configuration is missing. Restore firebase-applet-config.json or re-run Firebase setup.');
   }
+  await signInWithPopup(authInstance, googleProvider);
 };
 
 export const logOut = async () => {
+  if (!authInstance) return;
   try {
-    await signOut(auth);
+    await signOut(authInstance);
   } catch (error) {
     console.error("Error signing out", error);
   }
@@ -46,10 +59,11 @@ export const logOut = async () => {
 
 // Test connection
 async function testConnection() {
+  if (!dbInstance) return;
   try {
-    await getDocFromServer(doc(db, 'test', 'connection'));
+    await getDocFromServer(doc(dbInstance, 'test', 'connection'));
   } catch (error) {
-    if(error instanceof Error && error.message.includes('the client is offline')) {
+    if (error instanceof Error && error.message.includes('the client is offline')) {
       console.error("Please check your Firebase configuration. ");
     }
   }

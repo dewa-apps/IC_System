@@ -1,3 +1,4 @@
+import 'dotenv/config';
 import express from "express";
 import cors from "cors";
 import { createServer as createViteServer } from "vite";
@@ -5,15 +6,39 @@ import path from "path";
 import { fileURLToPath } from "url";
 import fs from 'fs';
 import { initializeApp } from 'firebase/app';
-import { getFirestore, doc, setDoc, getDoc, serverTimestamp, collection, query, where, limit, getDocs, updateDoc, addDoc, runTransaction } from 'firebase/firestore';
+import { getFirestore, type Firestore, doc, setDoc, getDoc, serverTimestamp, collection, query, where, limit, getDocs, updateDoc, addDoc, runTransaction } from 'firebase/firestore';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const configStr = fs.readFileSync(path.join(process.cwd(), 'firebase-applet-config.json'), 'utf-8');
-const config = JSON.parse(configStr);
-const firebaseApp = initializeApp(config);
-const db = getFirestore(firebaseApp, config.firestoreDatabaseId);
+let rawConfig: Record<string, any> = {};
+try {
+  const configPath = path.join(process.cwd(), 'firebase-applet-config.json');
+  if (fs.existsSync(configPath)) {
+    rawConfig = JSON.parse(fs.readFileSync(configPath, 'utf-8')) || {};
+  }
+} catch (err) {
+  console.warn('Could not read firebase-applet-config.json:', err);
+}
+
+const config = {
+  apiKey: process.env.VITE_FIREBASE_API_KEY || rawConfig.apiKey,
+  authDomain: process.env.VITE_FIREBASE_AUTH_DOMAIN || rawConfig.authDomain,
+  projectId: process.env.VITE_FIREBASE_PROJECT_ID || rawConfig.projectId,
+  storageBucket: process.env.VITE_FIREBASE_STORAGE_BUCKET || rawConfig.storageBucket,
+  messagingSenderId: process.env.VITE_FIREBASE_MESSAGING_SENDER_ID || rawConfig.messagingSenderId,
+  appId: process.env.VITE_FIREBASE_APP_ID || rawConfig.appId,
+  firestoreDatabaseId: process.env.FIREBASE_DATABASE_ID || process.env.VITE_FIREBASE_DATABASE_ID || rawConfig.firestoreDatabaseId || '(default)',
+};
+
+let dbInstance: Firestore | null = null;
+if (config.projectId) {
+  const firebaseApp = initializeApp(config);
+  dbInstance = getFirestore(firebaseApp, config.firestoreDatabaseId);
+} else {
+  console.warn('Firebase configuration missing (firebase-applet-config.json not found or empty). Starting server with Firestore routes disabled.');
+}
+const db = dbInstance as unknown as Firestore;
 
 // Short-lived in-memory caches to shield Firestore from repeated webhook retries
 const MISSING_ENTITY_TTL_MS = 10 * 60 * 1000;
@@ -45,6 +70,9 @@ async function startServer() {
   // Webhook endpoint to receive emails from Google Apps Script
   app.post(["/api/webhooks/email-task", "/IC_System/api/webhooks/email-task"], async (req, res) => {
     try {
+      if (!dbInstance) {
+        return res.status(503).json({ success: false, error: "Firebase configuration is missing on the server." });
+      }
       const { secret, action, taskData } = req.body;
       
       if (secret !== "SIRCLO_INVENTORY_SECRET_TASK") {
@@ -557,6 +585,9 @@ async function startServer() {
 
   app.post(["/api/upload-knowledge", "/IC_System/api/upload-knowledge"], async (req, res) => {
     try {
+      if (!dbInstance) {
+        return res.status(503).json({ error: "Firebase configuration is missing on the server." });
+      }
       const { fileName, mimeType, base64 } = req.body;
       const gasUrl = "https://script.google.com/macros/s/AKfycbwlC8ARWAHK6CtkdtHeOpqDw6pIjEAV3jxTrtCabiTgX5kDqlcaPOiO9NCWVDQNvqOgsQ/exec";
       
@@ -607,6 +638,9 @@ async function startServer() {
 
   app.post(["/api/sync-drive", "/IC_System/api/sync-drive"], async (req, res) => {
     try {
+      if (!dbInstance) {
+        return res.status(503).json({ error: "Firebase configuration is missing on the server." });
+      }
       const gasUrl = "https://script.google.com/macros/s/AKfycbwlC8ARWAHK6CtkdtHeOpqDw6pIjEAV3jxTrtCabiTgX5kDqlcaPOiO9NCWVDQNvqOgsQ/exec";
       const payload = JSON.stringify({
         action: 'getDriveFolderText',
@@ -644,6 +678,9 @@ async function startServer() {
   
   app.post(["/api/save-manual-knowledge", "/IC_System/api/save-manual-knowledge"], async (req, res) => {
     try {
+       if (!dbInstance) {
+         return res.status(503).json({ error: "Firebase configuration is missing on the server." });
+       }
        const { text } = req.body;
        const docRef = doc(db, "globals", "drive_knowledge_base");
        const docSnap = await getDoc(docRef);
@@ -673,15 +710,17 @@ async function startServer() {
       let cDrive = contextData.driveData || [];
 
       // Fetch Drive Knowledge Base from Firestore
-      try {
-        const driveDoc = await getDoc(doc(db, "globals", "drive_knowledge_base"));
-        if (driveDoc.exists()) {
-           const driveData = driveDoc.data()?.data || [];
-           const manualData = driveDoc.data()?.manualData || [];
-           cDrive = [...driveData, ...manualData];
+      if (dbInstance) {
+        try {
+          const driveDoc = await getDoc(doc(db, "globals", "drive_knowledge_base"));
+          if (driveDoc.exists()) {
+             const driveData = driveDoc.data()?.data || [];
+             const manualData = driveDoc.data()?.manualData || [];
+             cDrive = [...driveData, ...manualData];
+          }
+        } catch (err) {
+          console.error("Failed to fetch drive data from firestore", err);
         }
-      } catch (err) {
-        console.error("Failed to fetch drive data from firestore", err);
       }
 
       if (kiloApiKey) {

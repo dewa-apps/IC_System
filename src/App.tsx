@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { apiFetch, formatDoc } from './apiInterceptor';
 import { auth, db } from './firebase';
-import { collection, query, where, orderBy, onSnapshot, updateDoc, doc, limit, setDoc, addDoc, writeBatch, getDoc, serverTimestamp } from 'firebase/firestore';
+import { collection, query, where, orderBy, onSnapshot, updateDoc, doc, limit, setDoc, addDoc, writeBatch, getDoc, getDocs, serverTimestamp } from 'firebase/firestore';
 import toast from 'react-hot-toast';
 import { 
   Layout, 
@@ -1121,8 +1121,8 @@ export default function App() {
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [tasks, setTasks] = useState<Task[]>([]);
   const [systemLogs, setSystemLogs] = useState<ActivityLog[]>([]);
-  const [taskLimit, setTaskLimit] = useState(50);
-  const [hasMoreTasks, setHasMoreTasks] = useState(true);
+  const [taskLimit, setTaskLimit] = useState(500);
+  const [hasMoreTasks, setHasMoreTasks] = useState(false);
   const [columns, setColumns] = useState<{ id: TaskStatus; label: string }[]>([
     { id: 'TODO', label: 'To Do' },
     { id: 'IN_PROGRESS', label: 'In Progress' },
@@ -1158,6 +1158,14 @@ export default function App() {
   const [dataKlaim, setDataKlaim] = useState<DataListKlaim[]>([]);
   const [dataBeritaAcara, setDataBeritaAcara] = useState<BeritaAcara[]>([]);
   const [myDigitalSignature, setMyDigitalSignature] = useState<string | null>(null);
+  const [activatedModules, setActivatedModules] = useState({
+    links: false,
+    jadwal: false,
+    klaim: false,
+    beritaAcara: false,
+    templates: false,
+    signature: false,
+  });
   const [pendingOpenBaId, setPendingOpenBaId] = useState<string | null>(null);
   const [pendingBaPrefill, setPendingBaPrefill] = useState<BeritaAcaraPrefillData | null>(null);
   const [dataWarehouse, setDataWarehouse] = useState<any[]>([]);
@@ -1623,29 +1631,79 @@ export default function App() {
   useEffect(() => {
     fetchUsers();
     fetchTasks();
-    fetchTemplates();
     fetchMetadataOptions();
   }, [currentUserUid]);
 
   const myNameInDb = users.find(u => u.email === currentUserEmail)?.name || currentUserName;
 
+  // Reset lazy-loaded module flags on logout / account switch
   useEffect(() => {
-    if (!currentUserUid) return;
-    
-    // Subscribe to metadata settings
-    const unsubscribeMeta = onSnapshot(doc(db, 'metadata', 'settings'), (docSnap) => {
-      if (docSnap.exists()) {
+    if (!currentUserUid) {
+      setActivatedModules({
+        links: false,
+        jadwal: false,
+        klaim: false,
+        beritaAcara: false,
+        templates: false,
+        signature: false,
+      });
+      setDataLinks([]);
+      setDataJadwal([]);
+      setDataKlaim([]);
+      setDataBeritaAcara([]);
+      setTemplates([]);
+      setMyDigitalSignature(null);
+      return;
+    }
+
+    // One-time fetch for metadata/settings (updated locally via updateBackupConfig)
+    let cancelled = false;
+    getDoc(doc(db, 'metadata', 'settings'))
+      .then((docSnap) => {
+        if (cancelled || !docSnap.exists()) return;
         const data = docSnap.data();
         if (data.backup) {
           setBackupConfig(data.backup);
         }
-      }
-    });
+      })
+      .catch((err) => console.warn('Failed to fetch metadata settings:', err));
 
     return () => {
-      unsubscribeMeta();
+      cancelled = true;
     };
   }, [currentUserUid]);
+
+  // Activate heavy Firestore collections lazily only when the user visits their view / opens modal
+  useEffect(() => {
+    if (!currentUserUid) return;
+    setActivatedModules((prev) => {
+      let next = prev;
+      const enable = (key: keyof typeof prev) => {
+        if (!next[key]) {
+          if (next === prev) next = { ...prev };
+          next[key] = true;
+        }
+      };
+      if (currentView === 'data-list-link') enable('links');
+      if (currentView === 'data-list-jadwal') enable('jadwal');
+      if (currentView === 'data-list-klaim') enable('klaim');
+      if (currentView === 'berita-acara' || pendingOpenBaId || pendingBaPrefill) {
+        enable('beritaAcara');
+        enable('klaim');
+        enable('signature');
+      }
+      if (currentView === 'audit') {
+        enable('links');
+        enable('jadwal');
+        enable('klaim');
+        enable('beritaAcara');
+      }
+      if (isModalOpen && !editingTask) {
+        enable('templates');
+      }
+      return next;
+    });
+  }, [currentUserUid, currentView, isModalOpen, editingTask, pendingOpenBaId, pendingBaPrefill]);
 
   // Subscribe to global Audit Log only when an admin opens the Audit Log view
   useEffect(() => {
@@ -1690,8 +1748,9 @@ export default function App() {
   };
 
   useEffect(() => {
+    if (!currentUserUid || currentView !== 'data-list-warehouse') return;
     fetchWarehouseData();
-  }, [currentUser]);
+  }, [currentUserUid, currentView]);
 
   const updateBackupConfig = async (config: BackupConfig) => {
     try {
@@ -1790,7 +1849,7 @@ export default function App() {
         await sendAll(minimalTasks, 'backupToSheets', '', undefined, 'tasks');
       }
       
-      if (target === 'all' || target === 'links') {
+      if ((target === 'all' || target === 'links') && dataLinksRef.current.length > 0) {
         const minimalLinks = dataLinksRef.current.map((item: any) => ({
           id: item.id,
           display_id: item.display_id,
@@ -1803,7 +1862,7 @@ export default function App() {
         await sendAll(minimalLinks, 'backupDataListLinksToSheets', 'sheetName', 'LINK', 'links');
       }
 
-      if (target === 'all' || target === 'jadwal') {
+      if ((target === 'all' || target === 'jadwal') && dataJadwalRef.current.length > 0) {
         const minimalJadwal = dataJadwalRef.current.map(item => ({
           id: item.id,
           display_id: item.display_id,
@@ -1822,7 +1881,7 @@ export default function App() {
         await sendAll(minimalJadwal, 'backupDataListJadwalToSheets', 'sheetName', 'JADWAL', 'jadwal');
       }
 
-      if (target === 'all' || target === 'klaim') {
+      if ((target === 'all' || target === 'klaim') && dataKlaimRef.current.length > 0) {
         const minimalKlaim = dataKlaimRef.current.map(item => ({
           id: item.id,
           display_id: item.display_id,
@@ -1987,23 +2046,26 @@ export default function App() {
     }
   }, [myNameInDb]);
 
+  // Lazy one-time fetch for personal digital signature (base64 PNG up to 300KB) only when BA view is opened
   useEffect(() => {
-    if (!currentUser?.uid) {
+    if (!currentUserUid) {
       setMyDigitalSignature(null);
       return;
     }
-    const sigRef = doc(db, 'user_signatures', currentUser.uid);
-    const unsubscribe = onSnapshot(
-      sigRef,
-      (snap) => {
+    if (!activatedModules.signature) return;
+    let cancelled = false;
+    getDoc(doc(db, 'user_signatures', currentUserUid))
+      .then((snap) => {
+        if (cancelled) return;
         setMyDigitalSignature(snap.exists() ? (snap.data()?.signature_image || null) : null);
-      },
-      (err) => {
-        console.warn('Failed to listen user signature:', err);
-      }
-    );
-    return () => unsubscribe();
-  }, [currentUser?.uid]);
+      })
+      .catch((err) => {
+        console.warn('Failed to load user signature:', err);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [currentUserUid, activatedModules.signature]);
 
 
   // Check for upcoming jadwal (H-1) and notify all users
@@ -2226,13 +2288,19 @@ export default function App() {
   const myEmailLowerForBa = (currentUser?.email || '').trim().toLowerCase();
   const pendingBaSignCount = React.useMemo(() => {
     if (!myEmailLowerForBa) return 0;
-    return dataBeritaAcara.filter((ba) => {
-      if (ba.status === 'VOID' || ba.status === 'DRAFT') return false;
-      return (ba.signers || []).some(
-        (s) => s.user_email?.trim().toLowerCase() === myEmailLowerForBa && !s.signed_at
-      );
-    }).length;
-  }, [dataBeritaAcara, myEmailLowerForBa]);
+    if (activatedModules.beritaAcara) {
+      return dataBeritaAcara.filter((ba) => {
+        if (ba.status === 'VOID' || ba.status === 'DRAFT') return false;
+        return (ba.signers || []).some(
+          (s) => s.user_email?.trim().toLowerCase() === myEmailLowerForBa && !s.signed_at
+        );
+      }).length;
+    }
+    // Before Berita Acara is opened, estimate pending count from already-loaded unread sign notifications (0 extra reads)
+    return notifications.filter(
+      (n: any) => !n.read && typeof n.id === 'string' && n.id.startsWith('ba_sign_')
+    ).length;
+  }, [activatedModules.beritaAcara, dataBeritaAcara, myEmailLowerForBa, notifications]);
 
   const handleCreateBaFromTask = (task: Task) => {
     const today = getJakartaToday();
@@ -2525,7 +2593,7 @@ export default function App() {
   useEffect(() => {
     if (!currentUserUid) return;
     
-    const unsubscribe = onSnapshot(collection(db, 'users'), async (snapshot) => {
+    const unsubscribe = onSnapshot(query(collection(db, 'users'), limit(200)), async (snapshot) => {
       const data = snapshot.docs.map(formatDoc) as AppUser[];
       setUsers(data);
       
@@ -2570,13 +2638,13 @@ export default function App() {
     const q = query(
       collection(db, 'tasks'), 
       orderBy('created_at', 'desc'), 
-      limit(5000)
+      limit(taskLimit)
     );
 
     const unsubscribe = onSnapshot(q, (snapshot) => {
       const data = snapshot.docs.map(formatDoc);
       setTasks(data);
-      setHasMoreTasks(data.length >= 5000);
+      setHasMoreTasks(data.length >= taskLimit);
       setLoading(false);
     }, (error) => {
       console.error('Failed to fetch tasks:', error);
@@ -2584,16 +2652,29 @@ export default function App() {
     });
 
     return () => unsubscribe();
-  }, [currentUserUid]);
+  }, [currentUserUid, taskLimit]);
 
   const fetchMetadataOptions = async () => {
     // Placeholder
   };
 
-  const fetchTemplates = async () => {
-    // Placeholder
-  };
+  const fetchTemplates = useCallback(async () => {
+    if (!currentUserUid) return;
+    try {
+      const snapshot = await getDocs(query(collection(db, 'templates'), limit(200)));
+      setTemplates(snapshot.docs.map(formatDoc) as Template[]);
+    } catch (err) {
+      console.warn('Failed to fetch templates:', err);
+    }
+  }, [currentUserUid]);
 
+  // Load templates once lazily when Create Task modal is first opened
+  useEffect(() => {
+    if (!currentUserUid || !activatedModules.templates) return;
+    void fetchTemplates();
+  }, [currentUserUid, activatedModules.templates, fetchTemplates]);
+
+  // Keep lightweight dropdowns metadata synced (1 single small doc)
   useEffect(() => {
     if (!currentUserUid) return;
     
@@ -2622,28 +2703,46 @@ export default function App() {
       }
     });
 
-    const unsubscribeTemplates = onSnapshot(query(collection(db, 'templates'), limit(200)), (snapshot) => {
-      setTemplates(snapshot.docs.map(formatDoc) as Template[]);
-    });
+    return () => {
+      unsubscribeMeta();
+    };
+  }, [currentUserUid]);
 
-    const unsubscribeDataLinks = onSnapshot(query(collection(db, 'data_list_link'), limit(1000)), (snapshot) => {
-      const links = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() })) as DataListLink[];
+  // Lazy listener: Data List Link (only subscribed once user visits Links, Audit, or opens AI chat)
+  useEffect(() => {
+    if (!currentUserUid || !activatedModules.links) return;
+    const unsubscribe = onSnapshot(query(collection(db, 'data_list_link'), limit(1000)), (snapshot) => {
+      const links = snapshot.docs.map(d => ({ id: d.id, ...d.data() })) as DataListLink[];
       setDataLinks(links);
     });
+    return () => unsubscribe();
+  }, [currentUserUid, activatedModules.links]);
 
-    const unsubscribeDataJadwal = onSnapshot(query(collection(db, 'data_list_jadwal'), limit(1000)), (snapshot) => {
-      const jadwal = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() })) as DataListJadwal[];
+  // Lazy listener: Data List Jadwal
+  useEffect(() => {
+    if (!currentUserUid || !activatedModules.jadwal) return;
+    const unsubscribe = onSnapshot(query(collection(db, 'data_list_jadwal'), limit(1000)), (snapshot) => {
+      const jadwal = snapshot.docs.map(d => ({ id: d.id, ...d.data() })) as DataListJadwal[];
       setDataJadwal(jadwal);
     });
+    return () => unsubscribe();
+  }, [currentUserUid, activatedModules.jadwal]);
 
-    const unsubscribeDataKlaim = onSnapshot(query(collection(db, 'data_list_klaim'), limit(1000)), (snapshot) => {
-      const klaim = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() })) as DataListKlaim[];
+  // Lazy listener: Data List Klaim
+  useEffect(() => {
+    if (!currentUserUid || !activatedModules.klaim) return;
+    const unsubscribe = onSnapshot(query(collection(db, 'data_list_klaim'), limit(1000)), (snapshot) => {
+      const klaim = snapshot.docs.map(d => ({ id: d.id, ...d.data() })) as DataListKlaim[];
       setDataKlaim(klaim);
     });
+    return () => unsubscribe();
+  }, [currentUserUid, activatedModules.klaim]);
 
-    // Bound Berita Acara initial fetch to latest 100 docs (docs contain base64 signatures/images billed per 4 KiB)
+  // Lazy listener: Berita Acara (latest 100 lightweight parent docs; heavy base64 media loaded on-demand from subcollection)
+  useEffect(() => {
+    if (!currentUserUid || !activatedModules.beritaAcara) return;
     const beritaAcaraQuery = query(collection(db, 'berita_acara'), orderBy('updated_at', 'desc'), limit(100));
-    const unsubscribeBeritaAcara = onSnapshot(
+    const unsubscribe = onSnapshot(
       beritaAcaraQuery,
       (snapshot) => {
         const list = snapshot.docs.map(formatDoc) as BeritaAcara[];
@@ -2653,16 +2752,8 @@ export default function App() {
         handleFirestoreError(error, OperationType.LIST, 'berita_acara');
       }
     );
-
-    return () => {
-      unsubscribeMeta();
-      unsubscribeTemplates();
-      unsubscribeDataLinks();
-      unsubscribeDataJadwal();
-      unsubscribeDataKlaim();
-      unsubscribeBeritaAcara();
-    };
-  }, [currentUserUid]);
+    return () => unsubscribe();
+  }, [currentUserUid, activatedModules.beritaAcara]);
 
   const handleSaveTemplate = async () => {
     if (!templateName.trim()) return;
@@ -2885,9 +2976,9 @@ export default function App() {
     
     fetchTaskLinks(editingTask.id);
     
-    // Subscribe to comments
+    // Subscribe to comments (bounded to 100 docs)
     const unsubscribeComments = onSnapshot(
-      query(collection(db, 'comments'), where('task_id', '==', editingTask.id)), 
+      query(collection(db, 'comments'), where('task_id', '==', editingTask.id), limit(100)), 
       (snapshot) => { 
         const items = snapshot.docs.map(formatDoc);
         items.sort((a, b) => {
@@ -2900,9 +2991,9 @@ export default function App() {
       (error) => console.error("Comment listener error:", error)
     );
     
-    // Subscribe to attachments
+    // Subscribe to attachments (bounded to 100 docs)
     const unsubscribeAttachments = onSnapshot(
-      query(collection(db, 'attachments'), where('task_id', '==', editingTask.id)), 
+      query(collection(db, 'attachments'), where('task_id', '==', editingTask.id), limit(100)), 
       (snapshot) => { 
         const items = snapshot.docs.map(formatDoc);
         items.sort((a, b) => {
@@ -2915,9 +3006,9 @@ export default function App() {
       (error) => console.error("Attachment listener error:", error)
     );
     
-    // Subscribe to activities
+    // Subscribe to activities (bounded to 100 docs)
     const unsubscribeActivities = onSnapshot(
-      query(collection(db, 'activity_log'), where('task_id', '==', editingTask.id)), 
+      query(collection(db, 'activity_log'), where('task_id', '==', editingTask.id), limit(100)), 
       (snapshot) => { 
         const items = snapshot.docs.map(formatDoc);
         items.sort((a, b) => {
@@ -4150,6 +4241,7 @@ export default function App() {
             currentUserUid={currentUser?.uid || ''}
             currentUserRole={currentUserRole}
             myDigitalSignature={myDigitalSignature}
+            onDigitalSignatureChange={setMyDigitalSignature}
             openBaIdRequest={pendingOpenBaId}
             onClearOpenBaIdRequest={() => setPendingOpenBaId(null)}
             prefillRequest={pendingBaPrefill}
@@ -4351,10 +4443,10 @@ export default function App() {
         {hasMoreTasks && (
           <div className="flex justify-center mt-8 pb-8">
             <button
-              onClick={() => setTaskLimit(prev => prev + 50)}
+              onClick={() => setTaskLimit(prev => prev + 500)}
               className="px-6 py-2 bg-[var(--bg-secondary)] border border-[var(--border-color)] text-[var(--text-primary)] rounded-full text-sm font-medium hover:bg-[var(--bg-surface)] hover:text-[var(--accent-color)] transition-colors shadow-sm flex items-center gap-2"
             >
-              Load More Tasks
+              Load More Tasks (+500)
             </button>
           </div>
         )}
@@ -4365,6 +4457,13 @@ export default function App() {
         {currentUser && currentUser.email && (
           <div className="no-print">
             <FloatingWidgetMenu
+              onOpenChat={() =>
+                setActivatedModules((prev) =>
+                  prev.links && prev.jadwal && prev.klaim
+                    ? prev
+                    : { ...prev, links: true, jadwal: true, klaim: true }
+                )
+              }
               chatProps={{
                 tasks,
                 dataJadwal,

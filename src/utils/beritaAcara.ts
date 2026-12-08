@@ -336,8 +336,8 @@ export async function compressImageFile(
   file: File,
   options: { maxWidth?: number; quality?: number; preserveTransparency?: boolean } = {}
 ): Promise<string> {
-  const maxWidth = options.maxWidth ?? 1400;
-  const quality = options.quality ?? 0.85;
+  const maxWidth = options.maxWidth ?? 1200;
+  const quality = options.quality ?? 0.78;
   const preserveTransparency = options.preserveTransparency ?? false;
 
   const dataUrl = await new Promise<string>((resolve, reject) => {

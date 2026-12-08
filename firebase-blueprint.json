@@ -210,6 +210,7 @@
         "linked_source_label": { "type": "string", "maxLength": 250 },
         "linked_klaim_id": { "type": "string", "maxLength": 128 },
         "linked_klaim_display_id": { "type": "string", "maxLength": 120 },
+        "has_external_media": { "type": "boolean" },
         "authorId": { "type": "string", "maxLength": 128 },
         "created_by": { "type": "string", "maxLength": 120 },
         "created_at": { "type": "string", "format": "date-time" },
@@ -231,6 +232,18 @@
         "created_at",
         "updated_at"
       ]
+    },
+    "BeritaAcaraMedia": {
+      "title": "BeritaAcaraMedia",
+      "description": "Heavy base64 images and digital signature images stored outside the parent BeritaAcara document to keep list reads lightweight.",
+      "type": "object",
+      "properties": {
+        "summary_images": { "type": "array", "description": "Compressed summary image items (max 10)." },
+        "attachment_images": { "type": "array", "description": "Compressed attachment image items (max 10)." },
+        "signer_signatures": { "type": "object", "description": "Map of signer ID to base64 signature PNG data URL (max 30 entries)." },
+        "updated_at": { "type": "string", "format": "date-time" }
+      },
+      "required": ["updated_at"]
     },
     "UserSignature": {
       "title": "UserSignature",
@@ -275,7 +288,13 @@
       "schema": {
         "$ref": "#/entities/BeritaAcara"
       },
-      "description": "Stores Berita Acara documents and metadata."
+      "description": "Stores Berita Acara documents and lightweight metadata."
+    },
+    "/berita_acara/{baId}/media/{mediaId}": {
+      "schema": {
+        "$ref": "#/entities/BeritaAcaraMedia"
+      },
+      "description": "Stores base64 images and signature images for a Berita Acara under document ID 'payload'."
     },
     "/user_signatures/{userId}": {
       "schema": {

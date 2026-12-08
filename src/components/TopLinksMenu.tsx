@@ -1,42 +1,61 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
-import { LinkIcon, ExternalLink, X, ChevronDown } from 'lucide-react';
-import { collection, query, orderBy, limit, onSnapshot, updateDoc, doc } from 'firebase/firestore';
+import { LinkIcon, ExternalLink, X } from 'lucide-react';
+import { collection, query, orderBy, limit, getDocs, updateDoc, doc, increment } from 'firebase/firestore';
 import { db } from '../firebase';
 import { DataListLink } from '../types';
 
 interface TopLinksMenuProps {
   isOpen: boolean;
   onClose: () => void;
+  dataLinks?: DataListLink[];
 }
 
-export default function TopLinksMenu({ isOpen, onClose }: TopLinksMenuProps) {
-  const [topLinks, setTopLinks] = useState<DataListLink[]>([]);
+export default function TopLinksMenu({ isOpen, onClose, dataLinks = [] }: TopLinksMenuProps) {
+  const [fetchedLinks, setFetchedLinks] = useState<DataListLink[]>([]);
+  const [hasFetched, setHasFetched] = useState(false);
 
   useEffect(() => {
+    if (!isOpen || dataLinks.length > 0 || hasFetched) return;
+    let cancelled = false;
     const q = query(
       collection(db, 'data_list_link'),
       orderBy('clickCount', 'desc'),
       limit(10)
     );
-
-    const unsubscribe = onSnapshot(q, (snapshot) => {
-      const links: DataListLink[] = [];
-      snapshot.forEach((doc) => {
-        links.push({ id: doc.id, ...doc.data() } as DataListLink);
+    getDocs(q)
+      .then((snapshot) => {
+        if (cancelled) return;
+        const links: DataListLink[] = snapshot.docs.map(
+          (d) => ({ id: d.id, ...d.data() } as DataListLink)
+        );
+        setFetchedLinks(links);
+        setHasFetched(true);
+      })
+      .catch((err) => {
+        console.warn('Failed to fetch top links:', err);
       });
-      // Filter out those with no clicks or explicitly zero just to show relevant ones?
-      // Or just take the top 10 as queried.
-      setTopLinks(links);
-    });
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, dataLinks.length, hasFetched]);
 
-    return () => unsubscribe();
-  }, []);
+  const topLinks = useMemo(() => {
+    const source = dataLinks.length > 0 ? dataLinks : fetchedLinks;
+    return [...source]
+      .sort((a, b) => (b.clickCount || 0) - (a.clickCount || 0))
+      .slice(0, 10);
+  }, [dataLinks, fetchedLinks]);
 
   const handleLinkClick = async (link: DataListLink) => {
+    setFetchedLinks((prev) =>
+      prev.map((item) =>
+        item.id === link.id ? { ...item, clickCount: (item.clickCount || 0) + 1 } : item
+      )
+    );
     try {
       await updateDoc(doc(db, 'data_list_link', link.id), {
-        clickCount: (link.clickCount || 0) + 1
+        clickCount: increment(1)
       });
     } catch (e) {
       console.error("Failed to update click count", e);

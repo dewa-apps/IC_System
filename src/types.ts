@@ -308,6 +308,7 @@ export interface BeritaAcara {
   attachment_mode: 'table' | 'image' | 'both';
   attachment_tables: BeritaAcaraTableBlock[];
   attachment_images: BeritaAcaraImageItem[];
+  has_external_media?: boolean;
   email_subject: string;
   status: BeritaAcaraStatus;
   revision_note?: string;

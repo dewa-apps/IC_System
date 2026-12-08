@@ -39,6 +39,13 @@ service cloud.firestore {
     function isOwner(userId) {
       return isAuthenticated() && request.auth.uid == userId;
     }
+
+    function isValidId(id) {
+      return id is string &&
+             id.size() >= 1 &&
+             id.size() <= 128 &&
+             id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
     
     function isDocOwner() {
       return isAuthenticated() && request.auth.uid == resource.data.authorId;
@@ -247,7 +254,17 @@ service cloud.firestore {
              (!('signers' in data) || (data.signers is list && data.signers.size() <= 30)) &&
              (!('summary_tables' in data) || (data.summary_tables is list && data.summary_tables.size() <= 20)) &&
              (!('attachment_tables' in data) || (data.attachment_tables is list && data.attachment_tables.size() <= 20)) &&
+             (!('has_external_media' in data) || data.has_external_media is bool) &&
              data.created_at is timestamp &&
+             data.updated_at is timestamp;
+    }
+
+    function isValidBeritaAcaraMedia(data) {
+      return data.keys().hasAll(['updated_at']) &&
+             data.keys().hasOnly(['summary_images', 'attachment_images', 'signer_signatures', 'updated_at']) &&
+             (!('summary_images' in data) || (data.summary_images is list && data.summary_images.size() <= 10)) &&
+             (!('attachment_images' in data) || (data.attachment_images is list && data.attachment_images.size() <= 10)) &&
+             (!('signer_signatures' in data) || (data.signer_signatures is map && data.signer_signatures.size() <= 30)) &&
              data.updated_at is timestamp;
     }
 
@@ -269,7 +286,7 @@ service cloud.firestore {
                          ) ||
                          (
                            resource.data.status != 'VOID' &&
-                           request.resource.data.diff(resource.data).affectedKeys().hasOnly(['signers', 'updated_at']) &&
+                           request.resource.data.diff(resource.data).affectedKeys().hasOnly(['signers', 'updated_at', 'has_external_media']) &&
                            request.resource.data.authorId == resource.data.authorId &&
                            request.resource.data.created_at == resource.data.created_at
                          ) ||
@@ -291,6 +308,38 @@ service cloud.firestore {
                        request.resource.data.updated_at == request.time;
       allow delete: if isAuthenticated() &&
                        resource.data.authorId == request.auth.uid;
+
+      match /media/{mediaId} {
+        allow get: if isAuthenticated() && isValidId(baId) && mediaId == 'payload';
+        allow list: if false;
+        allow create: if isAuthenticated() &&
+                         isValidId(baId) &&
+                         mediaId == 'payload' &&
+                         isValidBeritaAcaraMedia(request.resource.data) &&
+                         request.resource.data.updated_at == request.time &&
+                         exists(/databases/$(database)/documents/berita_acara/$(baId)) &&
+                         get(/databases/$(database)/documents/berita_acara/$(baId)).data.status != 'VOID' &&
+                         (
+                           get(/databases/$(database)/documents/berita_acara/$(baId)).data.authorId == request.auth.uid ||
+                           request.resource.data.keys().hasOnly(['signer_signatures', 'updated_at'])
+                         );
+        allow update: if isAuthenticated() &&
+                         isValidId(baId) &&
+                         mediaId == 'payload' &&
+                         isValidBeritaAcaraMedia(request.resource.data) &&
+                         request.resource.data.updated_at == request.time &&
+                         exists(/databases/$(database)/documents/berita_acara/$(baId)) &&
+                         get(/databases/$(database)/documents/berita_acara/$(baId)).data.status != 'VOID' &&
+                         (
+                           get(/databases/$(database)/documents/berita_acara/$(baId)).data.authorId == request.auth.uid ||
+                           request.resource.data.diff(resource.data).affectedKeys().hasOnly(['signer_signatures', 'updated_at'])
+                         );
+        allow delete: if isAuthenticated() &&
+                         isValidId(baId) &&
+                         mediaId == 'payload' &&
+                         exists(/databases/$(database)/documents/berita_acara/$(baId)) &&
+                         get(/databases/$(database)/documents/berita_acara/$(baId)).data.authorId == request.auth.uid;
+      }
     }
 
     function isValidUserSignature(data) {

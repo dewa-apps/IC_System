@@ -7,9 +7,10 @@ import QuickNotes from './QuickNotes';
 
 interface FloatingWidgetMenuProps {
   chatProps: any;
+  onOpenChat?: () => void;
 }
 
-export default function FloatingWidgetMenu({ chatProps }: FloatingWidgetMenuProps) {
+export default function FloatingWidgetMenu({ chatProps, onOpenChat }: FloatingWidgetMenuProps) {
   const [activeWidget, setActiveWidget] = useState<'chat' | 'topLinks' | 'quickNotes' | null>(null);
   const [isMenuOpen, setIsMenuOpen] = useState(false);
   const isDragging = useRef(false);
@@ -24,6 +25,9 @@ export default function FloatingWidgetMenu({ chatProps }: FloatingWidgetMenuProp
   };
 
   const openWidget = (widget: 'chat' | 'topLinks' | 'quickNotes') => {
+    if (widget === 'chat') {
+      onOpenChat?.();
+    }
     setActiveWidget(widget);
     setIsMenuOpen(false);
   };
@@ -112,6 +116,7 @@ export default function FloatingWidgetMenu({ chatProps }: FloatingWidgetMenuProp
       <TopLinksMenu 
         isOpen={activeWidget === 'topLinks'} 
         onClose={() => setActiveWidget(null)} 
+        dataLinks={chatProps?.dataLinks}
       />
       <QuickNotes
         isOpen={activeWidget === 'quickNotes'}

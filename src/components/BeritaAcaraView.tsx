@@ -128,6 +128,7 @@ interface BeritaAcaraViewProps {
   currentUserUid: string;
   currentUserRole: 'admin' | 'user';
   myDigitalSignature?: string | null;
+  onDigitalSignatureChange?: (signature: string | null) => void;
   openBaIdRequest?: string | null;
   onClearOpenBaIdRequest?: () => void;
   prefillRequest?: BeritaAcaraPrefillData | null;
@@ -240,6 +241,7 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
   currentUserUid,
   currentUserRole,
   myDigitalSignature = null,
+  onDigitalSignatureChange,
   openBaIdRequest = null,
   onClearOpenBaIdRequest,
   prefillRequest = null,
@@ -353,6 +355,110 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
 
   const [baActivities, setBaActivities] = useState<ActivityLog[]>([]);
   const [loadingActivities, setLoadingActivities] = useState(false);
+
+  // Lazy media hydration & cache for berita_acara/{baId}/media/payload (keeps list reads <2 KiB/doc)
+  type BaMediaPayload = {
+    summary_images?: BeritaAcaraImageItem[];
+    attachment_images?: BeritaAcaraImageItem[];
+    signer_signatures?: Record<string, string>;
+  };
+  const [isLoadingMedia, setIsLoadingMedia] = useState(false);
+  const baMediaCacheRef = useRef<Map<string, { versionKey: string; payload: BaMediaPayload }>>(
+    new Map()
+  );
+  const activeHydrateTokenRef = useRef<number>(0);
+
+  const getBaVersionKey = (item: Pick<BeritaAcara, 'updated_at'>): string => {
+    const raw = item.updated_at;
+    if (!raw) return '';
+    if (typeof raw === 'string' || typeof raw === 'number') return String(raw);
+    if (typeof raw?.toMillis === 'function') return String(raw.toMillis());
+    if (typeof raw?.seconds === 'number') return `${raw.seconds}_${raw.nanoseconds || 0}`;
+    return '';
+  };
+
+  const mergeBaWithMedia = (item: BeritaAcara, media: BaMediaPayload | null): BeritaAcara => {
+    if (!media) return item;
+    const sigMap = media.signer_signatures || {};
+    return {
+      ...item,
+      summary_images:
+        media.summary_images && media.summary_images.length > 0
+          ? media.summary_images
+          : item.summary_images?.length
+          ? item.summary_images
+          : [],
+      attachment_images:
+        media.attachment_images && media.attachment_images.length > 0
+          ? media.attachment_images
+          : item.attachment_images?.length
+          ? item.attachment_images
+          : [],
+      signers: (item.signers || []).map((s) =>
+        sigMap[s.id] ? { ...s, signature_image: sigMap[s.id] } : s
+      ),
+    };
+  };
+
+  const splitBaMediaFromPayload = <
+    T extends {
+      summary_images?: BeritaAcaraImageItem[];
+      attachment_images?: BeritaAcaraImageItem[];
+      signers?: BeritaAcaraSigner[];
+    }
+  >(
+    payload: T
+  ) => {
+    const summaryImages = (payload.summary_images || []).slice(0, 10);
+    const attachmentImages = (payload.attachment_images || []).slice(0, 10);
+    const signerSignatures: Record<string, string> = {};
+    const lightweightSigners = (payload.signers || []).map((s) => {
+      if (s.signature_image) {
+        signerSignatures[s.id] = s.signature_image;
+      }
+      const { signature_image: _sig, ...rest } = s;
+      return rest as BeritaAcaraSigner;
+    });
+    const hasExternalMedia =
+      summaryImages.length > 0 ||
+      attachmentImages.length > 0 ||
+      Object.keys(signerSignatures).length > 0;
+    return {
+      parentFields: {
+        ...payload,
+        signers: lightweightSigners,
+        summary_images: [] as BeritaAcaraImageItem[],
+        attachment_images: [] as BeritaAcaraImageItem[],
+        has_external_media: hasExternalMedia,
+      },
+      mediaPayload: {
+        summary_images: summaryImages,
+        attachment_images: attachmentImages,
+        signer_signatures: signerSignatures,
+      },
+      hasExternalMedia,
+    };
+  };
+
+  const hydrateBeritaAcaraMedia = async (item: BeritaAcara): Promise<BeritaAcara> => {
+    if (!item.id || !item.has_external_media) {
+      return item;
+    }
+    const versionKey = getBaVersionKey(item);
+    const cached = baMediaCacheRef.current.get(item.id);
+    if (cached && cached.versionKey === versionKey) {
+      return mergeBaWithMedia(item, cached.payload);
+    }
+    try {
+      const snap = await getDoc(doc(db, 'berita_acara', item.id, 'media', 'payload'));
+      const payload: BaMediaPayload = snap.exists() ? (snap.data() as BaMediaPayload) : {};
+      baMediaCacheRef.current.set(item.id, { versionKey, payload });
+      return mergeBaWithMedia(item, payload);
+    } catch (err) {
+      console.warn('Failed to hydrate BA media payload:', err);
+      return item;
+    }
+  };
 
   // Delete confirmation modal
   const [deleteTarget, setDeleteTarget] = useState<BeritaAcara | null>(null);
@@ -472,21 +578,28 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
     return () => unsub();
   }, [mode, draft.id]);
 
-  // Keep non-creator preview synced with live Firestore updates
+  // Keep non-creator preview synced with live Firestore updates (preserving hydrated subcollection media)
   useEffect(() => {
     if (mode !== 'editor' || !draft.id || isDraftCreator) return;
     const latest = baList.find((b) => b.id === draft.id);
     if (!latest) return;
-    setDraft({
-      ...latest,
-      sirclo_parties: latest.sirclo_parties?.length ? latest.sirclo_parties : [],
-      external_parties: latest.external_parties?.length ? latest.external_parties : [],
-      signers: latest.signers?.length ? latest.signers : [],
-      summary_tables: latest.summary_tables?.length ? latest.summary_tables : [],
-      summary_images: latest.summary_images?.length ? latest.summary_images : [],
-      attachment_tables: latest.attachment_tables?.length ? latest.attachment_tables : [],
-      attachment_images: latest.attachment_images?.length ? latest.attachment_images : [],
+    let cancelled = false;
+    hydrateBeritaAcaraMedia(latest).then((hydrated) => {
+      if (cancelled) return;
+      setDraft({
+        ...hydrated,
+        sirclo_parties: hydrated.sirclo_parties?.length ? hydrated.sirclo_parties : [],
+        external_parties: hydrated.external_parties?.length ? hydrated.external_parties : [],
+        signers: hydrated.signers?.length ? hydrated.signers : [],
+        summary_tables: hydrated.summary_tables?.length ? hydrated.summary_tables : [],
+        summary_images: hydrated.summary_images?.length ? hydrated.summary_images : [],
+        attachment_tables: hydrated.attachment_tables?.length ? hydrated.attachment_tables : [],
+        attachment_images: hydrated.attachment_images?.length ? hydrated.attachment_images : [],
+      });
     });
+    return () => {
+      cancelled = true;
+    };
   }, [baList, mode, draft.id, isDraftCreator]);
 
   // Open a specific BA when clicked from notification bell or deep link
@@ -1060,32 +1173,77 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
 
   const openEditEditor = (item: BeritaAcara) => {
     const canEdit = Boolean(effectiveUid && item.authorId === effectiveUid);
+    const versionKey = getBaVersionKey(item);
+    const cached = item.has_external_media ? baMediaCacheRef.current.get(item.id) : undefined;
+    const initialItem =
+      cached && cached.versionKey === versionKey ? mergeBaWithMedia(item, cached.payload) : item;
+
     setDraft({
-      ...item,
-      signature_columns: item.signature_columns || 3,
-      signature_align: item.signature_align || 'left',
-      signature_scale: item.signature_scale || 100,
-      signature_top_spacing: item.signature_top_spacing ?? 0,
-      sirclo_parties: item.sirclo_parties?.length ? item.sirclo_parties : [],
-      external_parties: item.external_parties?.length ? item.external_parties : [],
-      signers: item.signers?.length ? item.signers : [],
-      summary_tables: item.summary_tables?.length ? item.summary_tables : [],
-      summary_images: item.summary_images?.length ? item.summary_images : [],
-      attachment_tables: item.attachment_tables?.length ? item.attachment_tables : [],
-      attachment_images: item.attachment_images?.length ? item.attachment_images : [],
+      ...initialItem,
+      signature_columns: initialItem.signature_columns || 3,
+      signature_align: initialItem.signature_align || 'left',
+      signature_scale: initialItem.signature_scale || 100,
+      signature_top_spacing: initialItem.signature_top_spacing ?? 0,
+      sirclo_parties: initialItem.sirclo_parties?.length ? initialItem.sirclo_parties : [],
+      external_parties: initialItem.external_parties?.length ? initialItem.external_parties : [],
+      signers: initialItem.signers?.length ? initialItem.signers : [],
+      summary_tables: initialItem.summary_tables?.length ? initialItem.summary_tables : [],
+      summary_images: initialItem.summary_images?.length ? initialItem.summary_images : [],
+      attachment_tables: initialItem.attachment_tables?.length ? initialItem.attachment_tables : [],
+      attachment_images: initialItem.attachment_images?.length ? initialItem.attachment_images : [],
     });
     setEmailSubjectEditedManually(Boolean(item.email_subject));
     setShowAdvancedTexts(Boolean(item.intro_purpose_text || item.closing_text));
     setMobilePane(canEdit ? 'form' : 'preview');
     setMode('editor');
+
+    const token = ++activeHydrateTokenRef.current;
+    if (item.has_external_media && !(cached && cached.versionKey === versionKey)) {
+      setIsLoadingMedia(true);
+      hydrateBeritaAcaraMedia(item)
+        .then((hydrated) => {
+          if (activeHydrateTokenRef.current !== token) return;
+          const sigMap = new Map<string, string>();
+          (hydrated.signers || []).forEach((s) => {
+            if (s.signature_image) sigMap.set(s.id, s.signature_image);
+          });
+          setDraft((prev) => {
+            if (prev.id !== item.id) return prev;
+            return {
+              ...prev,
+              summary_images:
+                prev.summary_images?.length ? prev.summary_images : hydrated.summary_images || [],
+              attachment_images:
+                prev.attachment_images?.length
+                  ? prev.attachment_images
+                  : hydrated.attachment_images || [],
+              signers: (prev.signers || []).map((s) =>
+                !s.signature_image && sigMap.has(s.id)
+                  ? { ...s, signature_image: sigMap.get(s.id) }
+                  : s
+              ),
+            };
+          });
+        })
+        .finally(() => {
+          if (activeHydrateTokenRef.current === token) {
+            setIsLoadingMedia(false);
+          }
+        });
+    } else {
+      setIsLoadingMedia(false);
+    }
   };
 
-  const duplicateToNewEditor = (item: BeritaAcara) => {
+  const duplicateToNewEditor = async (rawItem: BeritaAcara) => {
+    const item = rawItem.has_external_media ? await hydrateBeritaAcaraMedia(rawItem) : rawItem;
     const today = getJakartaTodayDateStr();
     const [yrStr, moStr] = today.split('-');
     const year = Number(yrStr) || item.period_year;
     const month = Number(moStr) || item.period_month;
 
+    activeHydrateTokenRef.current += 1;
+    setIsLoadingMedia(false);
     setDraft({
       ...item,
       id: undefined,
@@ -1093,6 +1251,7 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
       created_by: undefined,
       created_at: undefined,
       updated_at: undefined,
+      has_external_media: undefined,
       revision_note: undefined,
       revision_requested_by: undefined,
       revision_requested_by_email: undefined,
@@ -1200,8 +1359,9 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
     }
   };
 
-  const handlePrintBaFromList = (item: BeritaAcara) => {
-    void handleExportPdf(item, item.sequence_number, item.id);
+  const handlePrintBaFromList = async (item: BeritaAcara) => {
+    const hydrated = item.has_external_media ? await hydrateBeritaAcaraMedia(item) : item;
+    await handleExportPdf(hydrated, hydrated.sequence_number, hydrated.id);
   };
 
   const handleSelectSubject = (selectedName: string) => {
@@ -2029,7 +2189,9 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
     setIsSigningBa(true);
     try {
       const baRef = doc(db, 'berita_acara', draft.id);
+      const mediaRef = doc(db, 'berita_acara', draft.id, 'media', 'payload');
       let updatedSigners: BeritaAcaraSigner[] = [];
+      let newlySignedIds: string[] = [];
       let wasAlreadyAllSigned = false;
 
       try {
@@ -2045,21 +2207,91 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
           const prevReg = (existing.signers || []).filter((s) => Boolean(s.user_email));
           wasAlreadyAllSigned =
             prevReg.length > 0 && prevReg.every((s) => Boolean(s.signed_at));
-          const nextSigners = stripUndefinedDeep(applySignatureToSignersList(existing.signers || []));
+
+          const signedIds: string[] = [];
+          const nextSignersForParent = stripUndefinedDeep(
+            (existing.signers || []).map((s) => {
+              const isMyEmail =
+                s.user_email && s.user_email.trim().toLowerCase() === normalizedMyEmail;
+              const matchesTarget = targetSignerId
+                ? s.id === targetSignerId
+                : isMyEmail && !s.signed_at;
+              if (!isMyEmail || !matchesTarget) return s;
+              signedIds.push(s.id);
+              const {
+                signature_scale: _sc,
+                signature_offset_x: _ox,
+                signature_offset_y: _oy,
+                signature_image: _img,
+                ...rest
+              } = s;
+              return {
+                ...rest,
+                signed_at: nowIso,
+                signed_at_display: formattedTimestamp,
+                signed_by_uid: uid,
+                signed_by_email: currentUserEmail,
+                is_certified: true,
+              };
+            })
+          );
+          newlySignedIds = signedIds;
           tx.update(baRef, {
-            signers: nextSigners,
+            signers: nextSignersForParent,
+            has_external_media: true,
             updated_at: serverTimestamp(),
           });
-          return nextSigners;
+          return nextSignersForParent;
         });
       } catch (err) {
         handleFirestoreError(err, OperationType.UPDATE, `berita_acara/${draft.id}`);
       }
 
-      setDraft((prev) => ({
-        ...prev,
-        signers: updatedSigners,
-      }));
+      if (newlySignedIds.length > 0) {
+        const newSigEntries: Record<string, string> = {};
+        newlySignedIds.forEach((sid) => {
+          newSigEntries[sid] = signatureDataUrl;
+        });
+        try {
+          await setDoc(
+            mediaRef,
+            {
+              signer_signatures: newSigEntries,
+              updated_at: serverTimestamp(),
+            },
+            { merge: true }
+          );
+        } catch (err) {
+          handleFirestoreError(err, OperationType.WRITE, `berita_acara/${draft.id}/media/payload`);
+        }
+
+        const prevCache = baMediaCacheRef.current.get(draft.id);
+        baMediaCacheRef.current.set(draft.id, {
+          versionKey: prevCache?.versionKey || '',
+          payload: {
+            ...(prevCache?.payload || {}),
+            signer_signatures: {
+              ...(prevCache?.payload?.signer_signatures || {}),
+              ...newSigEntries,
+            },
+          },
+        });
+      }
+
+      setDraft((prev) => {
+        const prevSigMap = new Map<string, string>();
+        (prev.signers || []).forEach((s) => {
+          if (s.signature_image) prevSigMap.set(s.id, s.signature_image);
+        });
+        newlySignedIds.forEach((sid) => prevSigMap.set(sid, signatureDataUrl));
+        return {
+          ...prev,
+          has_external_media: true,
+          signers: updatedSigners.map((s) =>
+            prevSigMap.has(s.id) ? { ...s, signature_image: prevSigMap.get(s.id) } : s
+          ),
+        };
+      });
 
       // Log signing activity
       try {
@@ -2206,6 +2438,10 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
   };
 
   const validateDraftForSave = (): string | null => {
+    if (isLoadingMedia) {
+      toast('Sedang memuat gambar & tanda tangan dokumen, coba sebentar lagi...', { icon: '⏳' });
+      return null;
+    }
     if (!draft.process_name.trim()) {
       toast.error('Proses yang dijalankan wajib diisi.');
       return null;
@@ -2400,8 +2636,14 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
         status: targetStatus,
       });
 
-      const estimatedBytes = new Blob([JSON.stringify(approxPayload)]).size;
-      if (estimatedBytes > 900_000) {
+      const { parentFields, mediaPayload, hasExternalMedia } =
+        splitBaMediaFromPayload(approxPayload);
+
+      const estimatedParentBytes = new Blob([JSON.stringify(parentFields)]).size;
+      const estimatedMediaBytes = hasExternalMedia
+        ? new Blob([JSON.stringify(mediaPayload)]).size
+        : 0;
+      if (estimatedParentBytes > 900_000 || estimatedMediaBytes > 900_000) {
         toast.error(
           'Ukuran lampiran atau gambar terlalu besar untuk disimpan (>900KB). Kurangi jumlah gambar atau baris tabel.'
         );
@@ -2411,8 +2653,9 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
 
       if (draft.id) {
         const docPath = `berita_acara/${draft.id}`;
+        const mediaRef = doc(db, 'berita_acara', draft.id, 'media', 'payload');
         const updateBody: Record<string, any> = {
-          ...approxPayload,
+          ...parentFields,
           authorId: draft.authorId || uid,
           created_by: draft.created_by || currentUserName,
           updated_at: serverTimestamp(),
@@ -2440,6 +2683,24 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
           handleFirestoreError(err, OperationType.UPDATE, docPath);
         }
 
+        if (hasExternalMedia) {
+          try {
+            await setDoc(mediaRef, {
+              ...mediaPayload,
+              updated_at: serverTimestamp(),
+            });
+            baMediaCacheRef.current.set(draft.id, {
+              versionKey: '',
+              payload: mediaPayload,
+            });
+          } catch (err) {
+            handleFirestoreError(err, OperationType.WRITE, `${docPath}/media/payload`);
+          }
+        } else if (draft.has_external_media) {
+          baMediaCacheRef.current.delete(draft.id);
+          deleteDoc(mediaRef).catch(() => {});
+        }
+
         try {
           await addDoc(collection(db, 'activity_log'), {
             task_id: draft.id,
@@ -2457,6 +2718,7 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
         setDraft((prev) => ({
           ...prev,
           ...approxPayload,
+          has_external_media: hasExternalMedia,
           ...(targetStatus === 'FINAL'
             ? {
                 revision_note: undefined,
@@ -2518,7 +2780,7 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
         const newDocRef = doc(collection(db, 'berita_acara'));
         try {
           await setDoc(newDocRef, {
-            ...approxPayload,
+            ...parentFields,
             authorId: uid,
             created_by: currentUserName,
             created_at: serverTimestamp(),
@@ -2526,6 +2788,25 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
           });
         } catch (err) {
           handleFirestoreError(err, OperationType.CREATE, `berita_acara/${newDocRef.id}`);
+        }
+
+        if (hasExternalMedia) {
+          try {
+            await setDoc(doc(db, 'berita_acara', newDocRef.id, 'media', 'payload'), {
+              ...mediaPayload,
+              updated_at: serverTimestamp(),
+            });
+            baMediaCacheRef.current.set(newDocRef.id, {
+              versionKey: '',
+              payload: mediaPayload,
+            });
+          } catch (err) {
+            handleFirestoreError(
+              err,
+              OperationType.CREATE,
+              `berita_acara/${newDocRef.id}/media/payload`
+            );
+          }
         }
 
         try {
@@ -2546,6 +2827,7 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
           authorId: uid,
           created_by: currentUserName,
           ...approxPayload,
+          has_external_media: hasExternalMedia,
         }));
 
         let notifStats = { inAppCount: 0, emailSentCount: 0, emailFailedCount: 0 };
@@ -2598,6 +2880,15 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
     }
     setIsDeleting(true);
     try {
+      if (deleteTarget.has_external_media) {
+        try {
+          await deleteDoc(doc(db, 'berita_acara', deleteTarget.id, 'media', 'payload'));
+        } catch (mediaDelErr) {
+          console.warn('Media payload delete skipped:', mediaDelErr);
+        }
+      }
+      baMediaCacheRef.current.delete(deleteTarget.id);
+
       try {
         await deleteDoc(doc(db, 'berita_acara', deleteTarget.id));
       } catch (err) {
@@ -5956,6 +6247,7 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
         userEmail={currentUserEmail}
         userName={currentUserName}
         currentSignature={myDigitalSignature}
+        onSaved={onDigitalSignatureChange}
         onApplyAndSign={
           pendingSignSetupTarget
             ? async (sig) => {

@@ -686,6 +686,11 @@ Pada **Firestore Enterprise Edition**, *single-field index* tidak dibuat otomati
 | `activity_log` | `created_at` | Descending | Audit Log global |
 | `notifications` | `recipient` | Ascending | Notifikasi per user |
 | `berita_acara` | `updated_at` | Descending | Daftar Berita Acara terbaru |
+| `comments` | `task_id` | Ascending | Komentar pada detail task |
+| `attachments` | `task_id` | Ascending | Lampiran pada detail task & klaim |
+| `task_links` | `source_task_id` | Ascending | Relasi antar-task (source) |
+| `task_links` | `target_task_id` | Ascending | Relasi antar-task (target) |
+| `data_list_link` | `clickCount` | Descending | Widget Top 10 Links |
 
 *(Jika ada thread yang diberi label `IC-Task-Error` karena gagal 3× berturut-turut, periksa log GAS lalu lepas label tersebut bila ingin dicoba ulang.)*
 

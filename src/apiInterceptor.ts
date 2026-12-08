@@ -483,7 +483,7 @@ export const apiFetch = async (input: RequestInfo | URL, init?: RequestInit) => 
       
       const urlObj = new URL(url, window.location.origin);
       const limitParam = urlObj.searchParams.get('limit');
-      const limitVal = limitParam ? parseInt(limitParam, 10) : 5000;
+      const limitVal = limitParam ? parseInt(limitParam, 10) : 500;
 
       const q = query(collection(db, 'tasks'), orderBy('created_at', 'desc'), limit(limitVal));
       const snapshot = await getDocs(q);
@@ -863,7 +863,7 @@ export const apiFetch = async (input: RequestInfo | URL, init?: RequestInit) => 
     // --- ACTIVITIES ---
     if (segments[0] === 'tasks' && segments[2] === 'activities' && method === 'GET') {
       const taskId = segments[1];
-      const q = query(collection(db, 'activity_log'), where('task_id', '==', taskId), orderBy('created_at', 'desc'));
+      const q = query(collection(db, 'activity_log'), where('task_id', '==', taskId), orderBy('created_at', 'desc'), limit(100));
       const snapshot = await getDocs(q);
       return new Response(JSON.stringify(snapshot.docs.map(formatDoc)), { status: 200 });
     }
@@ -873,11 +873,11 @@ export const apiFetch = async (input: RequestInfo | URL, init?: RequestInit) => 
       const taskId = segments[1];
       
       // Fetch where current task is source
-      const qSource = query(collection(db, 'task_links'), where('source_task_id', '==', taskId));
+      const qSource = query(collection(db, 'task_links'), where('source_task_id', '==', taskId), limit(50));
       const sourceSnapshot = await getDocs(qSource);
       
       // Fetch where current task is target
-      const qTarget = query(collection(db, 'task_links'), where('target_task_id', '==', taskId));
+      const qTarget = query(collection(db, 'task_links'), where('target_task_id', '==', taskId), limit(50));
       const targetSnapshot = await getDocs(qTarget);
       
       // Merge results, avoiding duplicates (though there shouldn't be any)
@@ -983,7 +983,7 @@ export const apiFetch = async (input: RequestInfo | URL, init?: RequestInit) => 
     // --- KLAIM ATTACHMENTS ---
     if (segments[0] === 'klaim' && segments[2] === 'attachments' && method === 'GET') {
       const klaimId = segments[1];
-      const q = query(collection(db, 'attachments'), where('task_id', '==', klaimId));
+      const q = query(collection(db, 'attachments'), where('task_id', '==', klaimId), limit(100));
       const snapshot = await getDocs(q);
       const items = snapshot.docs.map(formatDoc);
       items.sort((a, b) => {
@@ -1083,7 +1083,7 @@ export const apiFetch = async (input: RequestInfo | URL, init?: RequestInit) => 
 
     if (segments[0] === 'klaim' && segments[2] === 'activities' && method === 'GET') {
       const klaimId = segments[1];
-      const q = query(collection(db, 'activity_log'), where('task_id', '==', klaimId));
+      const q = query(collection(db, 'activity_log'), where('task_id', '==', klaimId), limit(100));
       const snapshot = await getDocs(q);
       const items = snapshot.docs.map(formatDoc);
       items.sort((a, b) => {
@@ -1097,7 +1097,7 @@ export const apiFetch = async (input: RequestInfo | URL, init?: RequestInit) => 
     // --- ATTACHMENTS ---
     if (segments[0] === 'tasks' && segments[2] === 'attachments' && method === 'GET') {
       const taskId = segments[1];
-      const q = query(collection(db, 'attachments'), where('task_id', '==', taskId));
+      const q = query(collection(db, 'attachments'), where('task_id', '==', taskId), limit(100));
       const snapshot = await getDocs(q);
       const items = snapshot.docs.map(formatDoc);
       items.sort((a, b) => {

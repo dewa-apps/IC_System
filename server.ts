@@ -164,38 +164,64 @@ async function startServer() {
           taskData?.from ||
           "";
 
-        if (!threadId) {
+        const rawDisplayId = String(
+          req.body.display_id ||
+          req.body.displayId ||
+          taskData?.display_id ||
+          ""
+        ).trim().toUpperCase().replace(/^#/, "");
+        const fallbackDisplayId = /^IC-\d+$/.test(rawDisplayId) ? rawDisplayId : "";
+
+        if (!threadId && !fallbackDisplayId) {
           return res.status(400).json({ success: false, message: "email_thread_id wajib diisi untuk mark_done." });
         }
 
-        const cachedMissingUntil = missingThreadCache.get(threadId);
+        const missingCacheKey = `${threadId}|${fallbackDisplayId}`;
+        const cachedMissingUntil = missingThreadCache.get(missingCacheKey);
         if (cachedMissingUntil && cachedMissingUntil > Date.now()) {
           return res.status(200).json({
             success: false,
             code: "TASK_NOT_FOUND",
             cached: true,
-            message: `Task dengan email_thread_id ${threadId} belum ditemukan di database.`
+            message: `Task dengan email_thread_id ${threadId || fallbackDisplayId} belum ditemukan di database.`
           });
         }
 
-        const existingTaskQuery = query(
-          collection(db, "tasks"),
-          where("email_thread_id", "==", threadId),
-          limit(1)
-        );
-        const existingTaskSnap = await getDocs(existingTaskQuery);
+        let taskDoc: any = null;
+        if (threadId) {
+          const existingTaskQuery = query(
+            collection(db, "tasks"),
+            where("email_thread_id", "==", threadId),
+            limit(1)
+          );
+          const existingTaskSnap = await getDocs(existingTaskQuery);
+          if (!existingTaskSnap.empty) {
+            taskDoc = existingTaskSnap.docs[0];
+          }
+        }
 
-        if (existingTaskSnap.empty) {
-          setBoundedCache(missingThreadCache, threadId, Date.now() + MISSING_ENTITY_TTL_MS);
+        if (!taskDoc && fallbackDisplayId) {
+          const byDisplayIdQuery = query(
+            collection(db, "tasks"),
+            where("display_id", "==", fallbackDisplayId),
+            limit(1)
+          );
+          const byDisplayIdSnap = await getDocs(byDisplayIdQuery);
+          if (!byDisplayIdSnap.empty) {
+            taskDoc = byDisplayIdSnap.docs[0];
+          }
+        }
+
+        if (!taskDoc) {
+          setBoundedCache(missingThreadCache, missingCacheKey, Date.now() + MISSING_ENTITY_TTL_MS);
           return res.status(200).json({
             success: false,
             code: "TASK_NOT_FOUND",
-            message: `Task dengan email_thread_id ${threadId} belum ditemukan di database.`
+            message: `Task dengan email_thread_id ${threadId}${fallbackDisplayId ? ` / ${fallbackDisplayId}` : ""} belum ditemukan di database.`
           });
         }
 
-        missingThreadCache.delete(threadId);
-        const taskDoc = existingTaskSnap.docs[0];
+        missingThreadCache.delete(missingCacheKey);
         const existingTask = taskDoc.data();
         const currentStatus = String(existingTask.status || "TODO").toUpperCase();
         const currentAssignee = String(existingTask.assignee || "").trim();

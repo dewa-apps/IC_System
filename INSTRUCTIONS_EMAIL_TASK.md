@@ -57,7 +57,7 @@ function processEmailTasks() {
 
   var MAX_RETRIES = 3;
   var MAX_THREADS_PER_RUN = 20;
-  var MAX_SEARCH_THREADS = 50;
+  var MAX_SEARCH_THREADS = 100;
 
   // URL untuk endpoint webhook di server kita
   // Karena script dijalankan dari luar (Apps Script), Anda harus menggunakan URL public (misalnya Vercel Anda).
@@ -250,8 +250,13 @@ function processEmailTasks() {
         muteHttpExceptions: true
       };
       var response = UrlFetchApp.fetch(webhookUrl, options);
+      var statusCode = response.getResponseCode();
       var responseText = response.getContentText();
-      Logger.log("Response Backend: " + responseText);
+      Logger.log("Response Backend (HTTP " + statusCode + "): " + responseText);
+      if (statusCode >= 500 || statusCode === 429) {
+        Logger.log("Error sementara server/kuota (HTTP " + statusCode + ") untuk thread " + thread.getId() + " — tidak diberi label " + errorLabelName + ", akan dicoba ulang otomatis.");
+        continue;
+      }
       try {
         var result = JSON.parse(responseText);
         if (result.success) {
@@ -267,8 +272,10 @@ function processEmailTasks() {
              candidateDoneMap[thread.getId()] = true;
              candidateDoneThreads.push(thread);
            }
+        } else if (result.transient || result.cached) {
+           Logger.log("Skip hitung retry (respons sementara/cache) untuk thread " + thread.getId() + ": " + (result.message || result.error || ""));
         } else {
-           Logger.log("Gagal memproses Task: " + result.message);
+           Logger.log("Gagal memproses Task: " + (result.message || result.error || ""));
            var failCount = incrementThreadRetryCount("create", thread.getId());
            if (failCount >= MAX_RETRIES) {
              Logger.log("Melewati batas retry (" + MAX_RETRIES + "x) untuk thread " + thread.getId() + " — diberi label " + errorLabelName);
@@ -292,7 +299,7 @@ function processDoneEmailTasks(webhookUrl, secretKey, createdLabelName, doneLabe
   // Catatan: Gmail Search mengabaikan simbol '#', sehingga "#done#" bisa menjaring kata "done"
   // di isi email, kutipan, maupun lampiran (.xlsx/.pdf). Validasi regex ketat #done# dilakukan di bawah.
   var doneQuery = '(label:' + createdLabelName + ' OR (to:inventorycontrol@sirclo.com "#task#")) "#done#" -label:' + doneLabelName + ' -label:' + errorLabelName;
-  var searchThreads = GmailApp.search(doneQuery, 0, maxSearchThreads || 50);
+  var searchThreads = GmailApp.search(doneQuery, 0, maxSearchThreads || 100);
   var seenThreadIds = {};
   var allThreads = [];
   var processedDoneCount = 0;
@@ -347,10 +354,12 @@ function processDoneEmailTasks(webhookUrl, secretKey, createdLabelName, doneLabe
 
     processedDoneCount++;
 
+    var fallbackTicketId = extractTicketDisplayIdFromThread(messages);
     var payload = {
       secret: secretKey,
       action: "mark_done",
       email_thread_id: thread.getId(),
+      display_id: fallbackTicketId || "",
       done_by_email: doneMessage.getFrom(),
       done_message_id: doneMessage.getId()
     };
@@ -362,8 +371,13 @@ function processDoneEmailTasks(webhookUrl, secretKey, createdLabelName, doneLabe
         payload: JSON.stringify(payload),
         muteHttpExceptions: true
       });
+      var statusCode = response.getResponseCode();
       var responseText = response.getContentText();
-      Logger.log("Response #Done# Backend: " + responseText);
+      Logger.log("Response #Done# Backend (HTTP " + statusCode + "): " + responseText);
+      if (statusCode >= 500 || statusCode === 429) {
+        Logger.log("Error sementara server/kuota (HTTP " + statusCode + ") pada #Done# thread " + thread.getId() + " — tidak diberi label " + errorLabelName + ", akan dicoba ulang otomatis.");
+        continue;
+      }
       try {
         var result = JSON.parse(responseText);
         if (result.success) {
@@ -371,9 +385,10 @@ function processDoneEmailTasks(webhookUrl, secretKey, createdLabelName, doneLabe
           thread.addLabel(doneLabel);
           clearThreadRetryCount("done", thread.getId());
           clearThreadScannedWithoutTag("done", thread.getId());
+        } else if (result.transient || result.cached) {
+          Logger.log("Skip hitung retry #Done# (respons sementara/cache) untuk thread " + thread.getId() + ": " + (result.message || result.error || ""));
         } else {
-          Logger.log("Belum bisa mark DONE (" + thread.getId() + "): " + result.message);
-          // Jangan hitung retry saat respons berasal dari cache sementara hanya jika belum pernah dicoba
+          Logger.log("Belum bisa mark DONE (" + thread.getId() + "): " + (result.message || result.error || ""));
           var doneFailCount = incrementThreadRetryCount("done", thread.getId());
           if (doneFailCount >= maxRetries) {
             Logger.log("Melewati batas retry #Done# (" + maxRetries + "x) untuk thread " + thread.getId() + " — diberi label " + errorLabelName);
@@ -631,14 +646,51 @@ function threadHasDoneHashtag(messages) {
   return findFirstDoneMessage(messages) !== null;
 }
 
+function extractOwnHtmlText(htmlBody) {
+  if (!htmlBody) return "";
+  var stripped = String(htmlBody)
+    .replace(/<div[^>]*class=["'][^"']*gmail_(?:quote|extra|signature)[^"']*["'][\s\S]*$/i, "")
+    .replace(/<blockquote[\s\S]*$/i, "")
+    .replace(/<style[\s\S]*?<\/style>/gi, " ")
+    .replace(/<script[\s\S]*?<\/script>/gi, " ")
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<\/(?:p|div|li|tr)>/gi, "\n")
+    .replace(/<[^>]+>/g, "")
+    .replace(/&nbsp;|&#160;/gi, " ")
+    .replace(/&#35;/g, "#");
+  return extractOwnEmailBody(stripped);
+}
+
 function findFirstDoneMessage(messages) {
   for (var i = 0; i < messages.length; i++) {
-    var ownBody = extractOwnEmailBody(messages[i].getPlainBody() || "");
-    if (hasDoneHashtag(ownBody)) {
+    var ownPlain = extractOwnEmailBody(messages[i].getPlainBody() || "");
+    if (hasDoneHashtag(ownPlain)) {
+      return messages[i];
+    }
+    var ownHtml = extractOwnHtmlText(messages[i].getBody() || "");
+    if (hasDoneHashtag(ownHtml)) {
       return messages[i];
     }
   }
   return null;
+}
+
+// Ambil Nomor Tiket resmi (misal IC-01367) dari email auto-reply "Update Progress Request"
+// sebagai fallback jika email_thread_id berbeda antar akun Gmail / thread terpecah.
+function extractTicketDisplayIdFromThread(messages) {
+  for (var i = messages.length - 1; i >= 0; i--) {
+    var plain = String(messages[i].getPlainBody() || "");
+    var plainMatch = plain.match(/Nomor\s+Tiket[\s:\r\n]*#?(IC-\d{4,})/i);
+    if (plainMatch && plainMatch[1]) {
+      return plainMatch[1].toUpperCase();
+    }
+    var html = String(messages[i].getBody() || "");
+    var htmlMatch = html.match(/Nomor\s+Tiket[\s\S]{0,120}?#?(IC-\d{4,})/i);
+    if (htmlMatch && htmlMatch[1]) {
+      return htmlMatch[1].toUpperCase();
+    }
+  }
+  return "";
 }
 
 function mergeEmailHeaders(headerList) {

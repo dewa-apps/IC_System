@@ -173,36 +173,61 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
         taskData?.from ||
         "";
 
-      if (!threadId) {
+      const rawDisplayId = String(
+        req.body.display_id ||
+        req.body.displayId ||
+        taskData?.display_id ||
+        ""
+      ).trim().toUpperCase().replace(/^#/, "");
+      const fallbackDisplayId = /^IC-\d+$/.test(rawDisplayId) ? rawDisplayId : "";
+
+      if (!threadId && !fallbackDisplayId) {
         return res.status(400).json({ success: false, message: "email_thread_id wajib diisi untuk mark_done." });
       }
 
-      const cachedMissingUntil = missingThreadCache.get(threadId);
+      const missingCacheKey = `${threadId}|${fallbackDisplayId}`;
+      const cachedMissingUntil = missingThreadCache.get(missingCacheKey);
       if (cachedMissingUntil && cachedMissingUntil > Date.now()) {
         return res.status(200).json({
           success: false,
           code: "TASK_NOT_FOUND",
           cached: true,
-          message: `Task dengan email_thread_id ${threadId} belum ditemukan di database.`
+          message: `Task dengan email_thread_id ${threadId || fallbackDisplayId} belum ditemukan di database.`
         });
       }
 
-      const existingTaskSnap = await db.collection("tasks")
-        .where("email_thread_id", "==", threadId)
-        .limit(1)
-        .get();
+      let taskDoc: admin.firestore.QueryDocumentSnapshot | null = null;
+      if (threadId) {
+        const existingTaskSnap = await db.collection("tasks")
+          .where("email_thread_id", "==", threadId)
+          .limit(1)
+          .get();
+        if (!existingTaskSnap.empty) {
+          taskDoc = existingTaskSnap.docs[0];
+        }
+      }
 
-      if (existingTaskSnap.empty) {
-        setBoundedCache(missingThreadCache, threadId, Date.now() + MISSING_ENTITY_TTL_MS);
+      // Fallback lookup by official ticket display_id (e.g., when threadId differs across Gmail accounts)
+      if (!taskDoc && fallbackDisplayId) {
+        const byDisplayIdSnap = await db.collection("tasks")
+          .where("display_id", "==", fallbackDisplayId)
+          .limit(1)
+          .get();
+        if (!byDisplayIdSnap.empty) {
+          taskDoc = byDisplayIdSnap.docs[0];
+        }
+      }
+
+      if (!taskDoc) {
+        setBoundedCache(missingThreadCache, missingCacheKey, Date.now() + MISSING_ENTITY_TTL_MS);
         return res.status(200).json({
           success: false,
           code: "TASK_NOT_FOUND",
-          message: `Task dengan email_thread_id ${threadId} belum ditemukan di database.`
+          message: `Task dengan email_thread_id ${threadId}${fallbackDisplayId ? ` / ${fallbackDisplayId}` : ""} belum ditemukan di database.`
         });
       }
 
-      missingThreadCache.delete(threadId);
-      const taskDoc = existingTaskSnap.docs[0];
+      missingThreadCache.delete(missingCacheKey);
       const existingTask = taskDoc.data();
       const currentStatus = String(existingTask.status || "TODO").toUpperCase();
       const currentAssignee = String(existingTask.assignee || "").trim();
@@ -569,8 +594,15 @@ export default async function handler(req: VercelRequest, res: VercelResponse) {
     }
 
     return res.status(200).json({ success: true, id: result.id, is_new_task: true, debug: debugInfo });
-  } catch (error) {
+  } catch (error: any) {
     console.error("Error creating task from webhook:", error);
-    return res.status(500).json({ error: String(error) });
+    const errStr = String(error || "");
+    const isQuotaError = error?.code === 8 || /RESOURCE_EXHAUSTED|quota exceeded/i.test(errStr);
+    return res.status(isQuotaError ? 503 : 500).json({
+      success: false,
+      transient: true,
+      code: isQuotaError ? "QUOTA_EXCEEDED" : "INTERNAL_ERROR",
+      error: errStr
+    });
   }
 }

@@ -2634,13 +2634,28 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
       !isSameDocBaseline || getBaLayoutSignature(draft) !== baseline!.layoutSig;
     const statusChanging = draft.status !== targetStatus;
 
+    const liveDoc = baList.find((b) => b.id === draft.id);
+    const hasInlineLegacyMediaOnParent = Boolean(
+      liveDoc &&
+        ((liveDoc.summary_images?.length || 0) > 0 ||
+          (liveDoc.attachment_images?.length || 0) > 0 ||
+          (liveDoc.signers || []).some((s) => Boolean(s.signature_image)))
+    );
+
     // If user already signed (auto-saved) and clicked Save without editing anything, don't reset signatures!
-    if (signedSigners.length > 0 && !hasContentChanges && !hasLayoutChanges && !statusChanging) {
+    // Still allow silent migration if the parent document holds legacy inline base64 media.
+    if (
+      signedSigners.length > 0 &&
+      !hasContentChanges &&
+      !hasLayoutChanges &&
+      !statusChanging &&
+      !hasInlineLegacyMediaOnParent
+    ) {
       toast.success('Dokumen & tanda tangan sudah tersimpan (tidak ada perubahan isi BA).');
       return;
     }
 
-    // If only signature layout/position changed on an already-signed BA (same status), save directly without resetting TTD
+    // If only signature layout/position changed or migrating legacy media on an already-signed BA (same status), save directly without resetting TTD
     if (signedSigners.length > 0 && !hasContentChanges && !statusChanging) {
       void executeSaveBa(targetStatus, false, false);
       return;

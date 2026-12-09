@@ -296,19 +296,29 @@ function processEmailTasks() {
 }
 
 function processDoneEmailTasks(webhookUrl, secretKey, createdLabelName, doneLabelName, doneLabel, errorLabelName, errorLabel, maxRetries, maxThreadsPerRun, maxSearchThreads, candidateDoneThreads) {
-  // Catatan: Gmail Search mengabaikan simbol '#', sehingga "#done#" bisa menjaring kata "done"
-  // di isi email, kutipan, maupun lampiran (.xlsx/.pdf). Validasi regex ketat #done# dilakukan di bawah.
-  var doneQuery = '(label:' + createdLabelName + ' OR (to:inventorycontrol@sirclo.com "#task#")) "#done#" -label:' + doneLabelName + ' -label:' + errorLabelName;
-  var searchThreads = GmailApp.search(doneQuery, 0, maxSearchThreads || 100);
+  // Ambil langsung thread aktif berlabel IC-Task-Created (diurutkan dari balasan terbaru)
+  // agar tidak tergantung pada tokenisasi Gmail Search terhadap simbol '#done#'.
+  // Thread yang belum berubah di-skip lewat CacheService (0 baca Firestore & <1 detik).
+  var activeCreatedQuery = 'label:' + createdLabelName + ' -label:' + doneLabelName + ' -label:' + errorLabelName;
+  var searchThreads = GmailApp.search(activeCreatedQuery, 0, maxSearchThreads || 100);
+
+  // Pencarian tambahan khusus thread baru yang mungkin belum sempat berlabel IC-Task-Created
+  var fallbackUnlabeledQuery = 'to:inventorycontrol@sirclo.com task done -label:' + createdLabelName + ' -label:' + doneLabelName + ' -label:' + errorLabelName + ' newer_than:14d';
+  var fallbackThreads = GmailApp.search(fallbackUnlabeledQuery, 0, 20);
+
   var seenThreadIds = {};
   var allThreads = [];
+  var isFromCreatedLabelQuery = {};
   var processedDoneCount = 0;
+  var skippedCacheCount = 0;
+  var skippedNoTagCount = 0;
 
   for (var c = 0; c < candidateDoneThreads.length; c++) {
     var cThread = candidateDoneThreads[c];
     var cId = cThread.getId();
     if (!seenThreadIds[cId]) {
       seenThreadIds[cId] = true;
+      isFromCreatedLabelQuery[cId] = true;
       allThreads.push(cThread);
     }
   }
@@ -318,9 +328,27 @@ function processDoneEmailTasks(webhookUrl, secretKey, createdLabelName, doneLabe
     var sId = sThread.getId();
     if (!seenThreadIds[sId]) {
       seenThreadIds[sId] = true;
+      isFromCreatedLabelQuery[sId] = true;
       allThreads.push(sThread);
     }
   }
+
+  for (var f = 0; f < fallbackThreads.length; f++) {
+    var fThread = fallbackThreads[f];
+    var fId = fThread.getId();
+    if (!seenThreadIds[fId]) {
+      seenThreadIds[fId] = true;
+      allThreads.push(fThread);
+    }
+  }
+
+  // Ambil cache batch sekali jalan agar pengecekan thread yang belum berubah sangat cepat
+  var cacheKeys = [];
+  for (var ck = 0; ck < allThreads.length; ck++) {
+    cacheKeys.push(getNoTagCacheKey("done", allThreads[ck].getId()));
+  }
+  var cachedMap = getCachedNoTagMap(cacheKeys);
+  var newCacheEntries = {};
 
   for (var i = 0; i < allThreads.length; i++) {
     if (processedDoneCount >= maxThreadsPerRun) {
@@ -328,37 +356,48 @@ function processDoneEmailTasks(webhookUrl, secretKey, createdLabelName, doneLabe
     }
 
     var thread = allThreads[i];
+    var threadId = thread.getId();
+    var cacheKey = getNoTagCacheKey("done", threadId);
+    var doneThreadSig = getThreadSignature(thread);
+
+    if (doneThreadSig && cachedMap[cacheKey] === doneThreadSig) {
+      skippedCacheCount++;
+      continue;
+    }
+
     if (threadHasLabelName(thread, doneLabelName) || threadHasLabelName(thread, errorLabelName)) {
       continue;
     }
 
-    var doneThreadSig = getThreadSignature(thread);
-    if (isThreadScannedWithoutTag("done", thread.getId(), doneThreadSig)) {
-      continue;
-    }
-
     var messages = thread.getMessages();
-    var hasCreatedOrTask = threadHasLabelName(thread, createdLabelName) || threadHasTaskHashtag(messages);
+    var hasCreatedOrTask = isFromCreatedLabelQuery[threadId] || threadHasLabelName(thread, createdLabelName) || threadHasTaskHashtag(messages);
     if (!hasCreatedOrTask) {
-      markThreadScannedWithoutTag("done", thread.getId(), doneThreadSig);
+      if (doneThreadSig) newCacheEntries[cacheKey] = doneThreadSig;
+      skippedNoTagCount++;
       continue;
     }
 
     var doneMessage = findFirstDoneMessage(messages);
     if (!doneMessage) {
       // JANGAN beri label IC-Task-Done jika memang belum ada hashtag #done# asli!
+      // Catat log diagnostik hanya jika #done# muncul di teks mentah (misal di dalam kutipan reply).
+      if (threadHasRawDoneHashtag(messages)) {
+        Logger.log("[DONE-SKIP-QUOTE] \"" + thread.getFirstMessageSubject() + "\" — #done# hanya terdeteksi di bagian kutipan reply.");
+      }
       // Simpan signature thread di cache agar tidak dibaca ulang sampai ada balasan email baru.
-      markThreadScannedWithoutTag("done", thread.getId(), doneThreadSig);
+      if (doneThreadSig) newCacheEntries[cacheKey] = doneThreadSig;
+      skippedNoTagCount++;
       continue;
     }
 
     processedDoneCount++;
 
     var fallbackTicketId = extractTicketDisplayIdFromThread(messages);
+    Logger.log("[DONE] Memproses thread: \"" + thread.getFirstMessageSubject() + "\" (threadId=" + threadId + (fallbackTicketId ? ", tiket=" + fallbackTicketId : "") + ")");
     var payload = {
       secret: secretKey,
       action: "mark_done",
-      email_thread_id: thread.getId(),
+      email_thread_id: threadId,
       display_id: fallbackTicketId || "",
       done_by_email: doneMessage.getFrom(),
       done_message_id: doneMessage.getId()
@@ -375,7 +414,7 @@ function processDoneEmailTasks(webhookUrl, secretKey, createdLabelName, doneLabe
       var responseText = response.getContentText();
       Logger.log("Response #Done# Backend (HTTP " + statusCode + "): " + responseText);
       if (statusCode >= 500 || statusCode === 429) {
-        Logger.log("Error sementara server/kuota (HTTP " + statusCode + ") pada #Done# thread " + thread.getId() + " — tidak diberi label " + errorLabelName + ", akan dicoba ulang otomatis.");
+        Logger.log("Error sementara server/kuota (HTTP " + statusCode + ") pada #Done# thread " + threadId + " — tidak diberi label " + errorLabelName + ", akan dicoba ulang otomatis.");
         continue;
       }
       try {
@@ -383,26 +422,29 @@ function processDoneEmailTasks(webhookUrl, secretKey, createdLabelName, doneLabe
         if (result.success) {
           Logger.log("Sukses proses #Done# task: " + (result.display_id || result.id) + (result.skipped_closed ? " (status CLOSED dilewati)" : ""));
           thread.addLabel(doneLabel);
-          clearThreadRetryCount("done", thread.getId());
-          clearThreadScannedWithoutTag("done", thread.getId());
+          clearThreadRetryCount("done", threadId);
+          clearThreadScannedWithoutTag("done", threadId);
         } else if (result.transient || result.cached) {
-          Logger.log("Skip hitung retry #Done# (respons sementara/cache) untuk thread " + thread.getId() + ": " + (result.message || result.error || ""));
+          Logger.log("Skip hitung retry #Done# (respons sementara/cache) untuk thread " + threadId + ": " + (result.message || result.error || ""));
         } else {
-          Logger.log("Belum bisa mark DONE (" + thread.getId() + "): " + (result.message || result.error || ""));
-          var doneFailCount = incrementThreadRetryCount("done", thread.getId());
+          Logger.log("Belum bisa mark DONE (" + threadId + "): " + (result.message || result.error || ""));
+          var doneFailCount = incrementThreadRetryCount("done", threadId);
           if (doneFailCount >= maxRetries) {
-            Logger.log("Melewati batas retry #Done# (" + maxRetries + "x) untuk thread " + thread.getId() + " — diberi label " + errorLabelName);
+            Logger.log("Melewati batas retry #Done# (" + maxRetries + "x) untuk thread " + threadId + " — diberi label " + errorLabelName);
             thread.addLabel(errorLabel);
-            clearThreadRetryCount("done", thread.getId());
+            clearThreadRetryCount("done", threadId);
           }
         }
       } catch (parseErr) {
         Logger.log("Respon #Done# backend bukan JSON valid: " + responseText);
       }
     } catch (err) {
-      Logger.log("Error #Done# Thread " + thread.getId() + " - " + err.toString());
+      Logger.log("Error #Done# Thread " + threadId + " - " + err.toString());
     }
   }
+
+  putCachedNoTagMap(newCacheEntries);
+  Logger.log("[DONE-SUMMARY] Kandidat: " + allThreads.length + " | cacheSkip: " + skippedCacheCount + " | belumAda#done#: " + skippedNoTagCount + " | kirimWebhook: " + processedDoneCount);
 }
 
 // ======================== Helpers ========================
@@ -437,7 +479,32 @@ function getThreadSignature(thread) {
 }
 
 function getNoTagCacheKey(scope, threadId) {
-  return "ic_notag_" + scope + "_" + threadId;
+  return "ic_notag_v2_" + scope + "_" + threadId;
+}
+
+function getCachedNoTagMap(keys) {
+  if (!keys || keys.length === 0) return {};
+  try {
+    return CacheService.getScriptCache().getAll(keys) || {};
+  } catch (e) {
+    return {};
+  }
+}
+
+function putCachedNoTagMap(entries) {
+  if (!entries) return;
+  var hasKeys = false;
+  for (var k in entries) {
+    if (entries.hasOwnProperty(k)) {
+      hasKeys = true;
+      break;
+    }
+  }
+  if (!hasKeys) return;
+  try {
+    // Cache maksimal 6 jam (21600 detik); otomatis batal jika ada pesan baru karena signature berubah
+    CacheService.getScriptCache().putAll(entries, 21600);
+  } catch (e) {}
 }
 
 function isThreadScannedWithoutTag(scope, threadId, signature) {
@@ -501,11 +568,12 @@ function isDirectiveTagLine(line) {
   return /^[ \t]*[*_]*#(?:task|category|priority|subtask|parent_task|done)#/i.test(line || "");
 }
 
-function isReplyQuoteBoundary(lines, index) {
+function isReplyQuoteBoundary(lines, index, stopAtSignature) {
+  var shouldStopAtSig = stopAtSignature !== false;
   var line = (lines[index] || "").replace(/\u00a0|\u202f/g, " ").trim();
   if (!line) return false;
   if (/^>/.test(line)) return true;
-  if (/^--\s*$/.test(lines[index] || "")) return true;
+  if (shouldStopAtSig && /^--\s*$/.test(lines[index] || "")) return true;
   if (/^-{4,}\s*(?:Original Message|Forwarded message)\s*-{4,}/i.test(line)) return true;
   if (/^_{5,}$/.test(line)) return true;
   if (/^(?:From|Dari)\s*:\s*.+@/i.test(line)) return true;
@@ -599,13 +667,13 @@ function extractTaskDescription(bodyText) {
   }).join("");
 }
 
-function extractOwnEmailBody(bodyText) {
+function extractOwnEmailBody(bodyText, stopAtSignature) {
   var normalized = String(bodyText || "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
   var lines = normalized.split("\n");
   var ownLines = [];
 
   for (var i = 0; i < lines.length; i++) {
-    if (isReplyQuoteBoundary(lines, i)) {
+    if (isReplyQuoteBoundary(lines, i, stopAtSignature)) {
       break;
     }
     ownLines.push(lines[i]);
@@ -614,12 +682,16 @@ function extractOwnEmailBody(bodyText) {
   return ownLines.join("\n");
 }
 
+function stripInvisibleChars(text) {
+  return String(text || "").replace(/[\u200B-\u200D\uFEFF\u00AD]/g, "");
+}
+
 function hasTaskHashtag(ownBody) {
-  return /#task#/i.test(ownBody || "");
+  return /#task#/i.test(stripInvisibleChars(ownBody));
 }
 
 function hasDoneHashtag(ownBody) {
-  return /#done#/i.test(ownBody || "");
+  return /#done#/i.test(stripInvisibleChars(ownBody));
 }
 
 function threadHasLabelName(thread, targetLabelName) {
@@ -634,7 +706,7 @@ function threadHasLabelName(thread, targetLabelName) {
 
 function threadHasTaskHashtag(messages) {
   for (var i = 0; i < messages.length; i++) {
-    var ownBody = extractOwnEmailBody(messages[i].getPlainBody() || "");
+    var ownBody = extractOwnEmailBody(messages[i].getPlainBody() || "", true);
     if (hasTaskHashtag(ownBody)) {
       return true;
     }
@@ -646,10 +718,13 @@ function threadHasDoneHashtag(messages) {
   return findFirstDoneMessage(messages) !== null;
 }
 
-function extractOwnHtmlText(htmlBody) {
+function extractOwnHtmlText(htmlBody, stopAtSignature) {
   if (!htmlBody) return "";
+  var quoteClassPattern = stopAtSignature === false
+    ? /<div[^>]*class=["'][^"']*gmail_(?:quote|extra)[^"']*["'][\s\S]*$/i
+    : /<div[^>]*class=["'][^"']*gmail_(?:quote|extra|signature)[^"']*["'][\s\S]*$/i;
   var stripped = String(htmlBody)
-    .replace(/<div[^>]*class=["'][^"']*gmail_(?:quote|extra|signature)[^"']*["'][\s\S]*$/i, "")
+    .replace(quoteClassPattern, "")
     .replace(/<blockquote[\s\S]*$/i, "")
     .replace(/<style[\s\S]*?<\/style>/gi, " ")
     .replace(/<script[\s\S]*?<\/script>/gi, " ")
@@ -658,16 +733,27 @@ function extractOwnHtmlText(htmlBody) {
     .replace(/<[^>]+>/g, "")
     .replace(/&nbsp;|&#160;/gi, " ")
     .replace(/&#35;/g, "#");
-  return extractOwnEmailBody(stripped);
+  return extractOwnEmailBody(stripped, stopAtSignature);
+}
+
+function threadHasRawDoneHashtag(messages) {
+  for (var i = 0; i < messages.length; i++) {
+    if (hasDoneHashtag(messages[i].getPlainBody() || "") || hasDoneHashtag(messages[i].getBody() || "")) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function findFirstDoneMessage(messages) {
   for (var i = 0; i < messages.length; i++) {
-    var ownPlain = extractOwnEmailBody(messages[i].getPlainBody() || "");
+    // stopAtSignature=false agar #done# yang tertulis di dekat/bawah garis "--" signature tetap terbaca,
+    // sementara kutipan email balasan sebelumnya (On/Pada...menulis, >, gmail_quote, blockquote) tetap diabaikan.
+    var ownPlain = extractOwnEmailBody(messages[i].getPlainBody() || "", false);
     if (hasDoneHashtag(ownPlain)) {
       return messages[i];
     }
-    var ownHtml = extractOwnHtmlText(messages[i].getBody() || "");
+    var ownHtml = extractOwnHtmlText(messages[i].getBody() || "", false);
     if (hasDoneHashtag(ownHtml)) {
       return messages[i];
     }

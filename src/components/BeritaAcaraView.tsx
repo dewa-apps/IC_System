@@ -330,6 +330,8 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
   const [saveConfirmModal, setSaveConfirmModal] = useState<{
     targetStatus: 'DRAFT' | 'FINAL';
     signedSigners: BeritaAcaraSigner[];
+    hasContentChanges: boolean;
+    hasLayoutChanges: boolean;
   } | null>(null);
   const [sendEmailOnSave, setSendEmailOnSave] = useState(true);
 
@@ -367,6 +369,79 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
     new Map()
   );
   const activeHydrateTokenRef = useRef<number>(0);
+
+  type BaSaveBaseline = {
+    id?: string;
+    status: 'DRAFT' | 'FINAL' | 'REVISION_REQUESTED' | 'VOID';
+    contentSig: string;
+    layoutSig: string;
+  };
+  const loadedBaselineRef = useRef<BaSaveBaseline | null>(null);
+
+  const getBaContentSignature = (source: EditorFormState): string => {
+    const normalizedSigners = (source.signers || []).map((s) => ({
+      id: s.id || '',
+      role_label: s.role_label || '',
+      party_side: s.party_side || 'SIRCLO',
+      name: s.name || '',
+      title: s.title || '',
+      user_email: (s.user_email || '').trim().toLowerCase(),
+      user_name: s.user_name || '',
+      // Non-certified manual stamp image counts as document content, while digital signature metadata/image does not
+      manual_sig: !s.is_certified && !s.signed_at ? s.signature_image || '' : '',
+    }));
+
+    return JSON.stringify({
+      process_name: (source.process_name || '').trim(),
+      subject_name: (source.subject_name || '').trim(),
+      subject_code: (source.subject_code || '').trim().toUpperCase(),
+      external_party_type: (source.external_party_type || '').trim(),
+      external_party_name: (source.external_party_name || '').trim(),
+      external_party_code: (source.external_party_code || '').trim().toUpperCase(),
+      period_month: Number(source.period_month || 0),
+      period_year: Number(source.period_year || 0),
+      ba_date: (source.ba_date || '').trim(),
+      location: (source.location || '').trim(),
+      reconciliation_start_date: (source.reconciliation_start_date || '').trim(),
+      reconciliation_end_date: (source.reconciliation_end_date || '').trim(),
+      intro_purpose_text: (source.intro_purpose_text || '').trim(),
+      closing_text: (source.closing_text || '').trim(),
+      sirclo_parties: source.sirclo_parties || [],
+      external_parties: source.external_parties || [],
+      signers: normalizedSigners,
+      summary_mode: source.summary_mode || 'table',
+      summary_tables: source.summary_tables || [],
+      summary_images: source.summary_images || [],
+      attachment_mode: source.attachment_mode || 'table',
+      attachment_tables: source.attachment_tables || [],
+      attachment_images: source.attachment_images || [],
+      email_subject: (source.email_subject || '').trim(),
+      linked_source_type: source.linked_source_type || '',
+      linked_source_id: source.linked_source_id || '',
+      linked_klaim_id: source.linked_klaim_id || '',
+    });
+  };
+
+  const getBaLayoutSignature = (source: EditorFormState): string =>
+    JSON.stringify({
+      signature_columns: source.signature_columns || 3,
+      signature_align: source.signature_align || 'left',
+      signature_scale: source.signature_scale || 100,
+      signature_top_spacing: source.signature_top_spacing ?? 0,
+      signer_layouts: (source.signers || []).map((s) => ({
+        id: s.id || '',
+        signature_scale: s.signature_scale ?? 100,
+        signature_offset_x: s.signature_offset_x ?? 0,
+        signature_offset_y: s.signature_offset_y ?? 0,
+      })),
+    });
+
+  const buildBaSaveBaseline = (source: EditorFormState): BaSaveBaseline => ({
+    id: source.id,
+    status: source.status,
+    contentSig: getBaContentSignature(source),
+    layoutSig: getBaLayoutSignature(source),
+  });
 
   const getBaVersionKey = (item: Pick<BeritaAcara, 'updated_at'>): string => {
     const raw = item.updated_at;
@@ -630,7 +705,7 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
       (extName ? getDefaultExternalCode(extName) : 'EXT');
     const extType = prefillRequest.external_party_type?.trim() || 'WH';
 
-    setDraft({
+    const prefilledDraft: EditorFormState = {
       ...base,
       process_name: prefillRequest.process_name?.trim() || base.process_name,
       subject_name: subjName,
@@ -664,7 +739,9 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
         sequenceNumber: 0,
         isDraft: true,
       }),
-    });
+    };
+    loadedBaselineRef.current = buildBaSaveBaseline(prefilledDraft);
+    setDraft(prefilledDraft);
     setEmailSubjectEditedManually(Boolean(prefillRequest.email_subject));
     setShowAdvancedTexts(Boolean(prefillRequest.intro_purpose_text));
     setMobilePane('form');
@@ -1153,14 +1230,16 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
       code: 'MST',
     };
     const firstExternal = externalPartyDropdownOptions[0];
-    setDraft({
+    const newDraft: EditorFormState = {
       ...baseDraft,
       process_name: firstProcess,
       subject_name: firstSubject.name,
       subject_code: firstSubject.code,
       external_party_name: firstExternal ? firstExternal.name : '',
       external_party_code: firstExternal ? firstExternal.code : 'EXT',
-    });
+    };
+    loadedBaselineRef.current = buildBaSaveBaseline(newDraft);
+    setDraft(newDraft);
     setEmailSubjectEditedManually(false);
     setShowAdvancedTexts(false);
     setMobilePane('form');
@@ -1178,7 +1257,7 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
     const initialItem =
       cached && cached.versionKey === versionKey ? mergeBaWithMedia(item, cached.payload) : item;
 
-    setDraft({
+    const initialFormState: EditorFormState = {
       ...initialItem,
       signature_columns: initialItem.signature_columns || 3,
       signature_align: initialItem.signature_align || 'left',
@@ -1191,7 +1270,10 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
       summary_images: initialItem.summary_images?.length ? initialItem.summary_images : [],
       attachment_tables: initialItem.attachment_tables?.length ? initialItem.attachment_tables : [],
       attachment_images: initialItem.attachment_images?.length ? initialItem.attachment_images : [],
-    });
+    };
+
+    loadedBaselineRef.current = buildBaSaveBaseline(initialFormState);
+    setDraft(initialFormState);
     setEmailSubjectEditedManually(Boolean(item.email_subject));
     setShowAdvancedTexts(Boolean(item.intro_purpose_text || item.closing_text));
     setMobilePane(canEdit ? 'form' : 'preview');
@@ -1203,6 +1285,22 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
       hydrateBeritaAcaraMedia(item)
         .then((hydrated) => {
           if (activeHydrateTokenRef.current !== token) return;
+          const hydratedBaselineState: EditorFormState = {
+            ...hydrated,
+            signature_columns: hydrated.signature_columns || 3,
+            signature_align: hydrated.signature_align || 'left',
+            signature_scale: hydrated.signature_scale || 100,
+            signature_top_spacing: hydrated.signature_top_spacing ?? 0,
+            sirclo_parties: hydrated.sirclo_parties?.length ? hydrated.sirclo_parties : [],
+            external_parties: hydrated.external_parties?.length ? hydrated.external_parties : [],
+            signers: hydrated.signers?.length ? hydrated.signers : [],
+            summary_tables: hydrated.summary_tables?.length ? hydrated.summary_tables : [],
+            summary_images: hydrated.summary_images?.length ? hydrated.summary_images : [],
+            attachment_tables: hydrated.attachment_tables?.length ? hydrated.attachment_tables : [],
+            attachment_images: hydrated.attachment_images?.length ? hydrated.attachment_images : [],
+          };
+          loadedBaselineRef.current = buildBaSaveBaseline(hydratedBaselineState);
+
           const sigMap = new Map<string, string>();
           (hydrated.signers || []).forEach((s) => {
             if (s.signature_image) sigMap.set(s.id, s.signature_image);
@@ -1244,7 +1342,7 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
 
     activeHydrateTokenRef.current += 1;
     setIsLoadingMedia(false);
-    setDraft({
+    const duplicatedDraft: EditorFormState = {
       ...item,
       id: undefined,
       authorId: undefined,
@@ -1300,7 +1398,9 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
         month,
         year
       ),
-    });
+    };
+    loadedBaselineRef.current = buildBaSaveBaseline(duplicatedDraft);
+    setDraft(duplicatedDraft);
     setEmailSubjectEditedManually(false);
     setShowAdvancedTexts(Boolean(item.intro_purpose_text || item.closing_text));
     setMobilePane('form');
@@ -2284,13 +2384,20 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
           if (s.signature_image) prevSigMap.set(s.id, s.signature_image);
         });
         newlySignedIds.forEach((sid) => prevSigMap.set(sid, signatureDataUrl));
-        return {
+        const nextState: EditorFormState = {
           ...prev,
           has_external_media: true,
           signers: updatedSigners.map((s) =>
             prevSigMap.has(s.id) ? { ...s, signature_image: prevSigMap.get(s.id) } : s
           ),
         };
+        if (loadedBaselineRef.current?.id === prev.id) {
+          loadedBaselineRef.current = {
+            ...loadedBaselineRef.current,
+            layoutSig: getBaLayoutSignature(nextState),
+          };
+        }
+        return nextState;
       });
 
       // Log signing activity
@@ -2413,8 +2520,8 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
 
       toast.success(
         allSignedNow
-          ? 'Berita Acara berhasil ditandatangani — Seluruh TTD digital (100%) kini lengkap!'
-          : 'Berita Acara berhasil ditandatangani (ICSystem Certified).'
+          ? 'Berita Acara berhasil ditandatangani & langsung tersimpan — Seluruh TTD digital (100%) kini lengkap!'
+          : 'Berita Acara berhasil ditandatangani & langsung tersimpan (ICSystem Certified).'
       );
     } catch (err: any) {
       console.error('Failed to digitally sign BA:', err);
@@ -2513,12 +2620,41 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
   const handleRequestSaveBa = (targetStatus: 'DRAFT' | 'FINAL') => {
     if (!validateDraftForSave()) return;
 
+    if (!draft.id) {
+      void executeSaveBa(targetStatus, false, true);
+      return;
+    }
+
     const signedSigners = getSignedSignersOnExistingBa();
-    if (draft.id && (targetStatus === 'FINAL' || signedSigners.length > 0)) {
-      setSendEmailOnSave(true);
+    const baseline = loadedBaselineRef.current;
+    const isSameDocBaseline = Boolean(baseline && baseline.id === draft.id);
+    const hasContentChanges =
+      !isSameDocBaseline || getBaContentSignature(draft) !== baseline!.contentSig;
+    const hasLayoutChanges =
+      !isSameDocBaseline || getBaLayoutSignature(draft) !== baseline!.layoutSig;
+    const statusChanging = draft.status !== targetStatus;
+
+    // If user already signed (auto-saved) and clicked Save without editing anything, don't reset signatures!
+    if (signedSigners.length > 0 && !hasContentChanges && !hasLayoutChanges && !statusChanging) {
+      toast.success('Dokumen & tanda tangan sudah tersimpan (tidak ada perubahan isi BA).');
+      return;
+    }
+
+    // If only signature layout/position changed on an already-signed BA (same status), save directly without resetting TTD
+    if (signedSigners.length > 0 && !hasContentChanges && !statusChanging) {
+      void executeSaveBa(targetStatus, false, false);
+      return;
+    }
+
+    if (targetStatus === 'FINAL' || signedSigners.length > 0) {
+      setSendEmailOnSave(
+        draft.signers.some((s) => Boolean(s.user_email) && !s.signed_at) || hasContentChanges
+      );
       setSaveConfirmModal({
         targetStatus,
         signedSigners,
+        hasContentChanges,
+        hasLayoutChanges,
       });
       return;
     }
@@ -2583,10 +2719,43 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
 
       const periodLabel = getPeriodLabel(draft.period_month, draft.period_year);
 
+      let workingSigners = draft.signers;
+      if (draft.id && !resetExistingSignatures) {
+        const liveDoc = baList.find((b) => b.id === draft.id);
+        const hasNewerServerSignatures = Boolean(
+          liveDoc?.signers?.some((liveS) => {
+            if (!liveS.signed_at && !liveS.is_certified) return false;
+            const localS = workingSigners.find((s) => s.id === liveS.id);
+            return Boolean(localS && !localS.signed_at && !localS.is_certified);
+          })
+        );
+        if (liveDoc && hasNewerServerSignatures) {
+          const hydratedLive = liveDoc.has_external_media
+            ? await hydrateBeritaAcaraMedia(liveDoc)
+            : liveDoc;
+          const liveSignerById = new Map((hydratedLive.signers || []).map((s) => [s.id, s]));
+          workingSigners = workingSigners.map((localS) => {
+            const liveS = liveSignerById.get(localS.id);
+            if (!liveS || !(liveS.signed_at || liveS.is_certified) || localS.signed_at) {
+              return localS;
+            }
+            return {
+              ...localS,
+              signed_at: liveS.signed_at,
+              signed_at_display: liveS.signed_at_display,
+              signed_by_uid: liveS.signed_by_uid,
+              signed_by_email: liveS.signed_by_email,
+              is_certified: liveS.is_certified,
+              signature_image: liveS.signature_image || localS.signature_image,
+            };
+          });
+        }
+      }
+
       const preparedSigners =
         draft.id && resetExistingSignatures
-          ? resetSignersDigitalSignatures(draft.signers)
-          : draft.signers;
+          ? resetSignersDigitalSignatures(workingSigners)
+          : workingSigners;
 
       // Guard approximate payload size (< 900KB for Firestore safety) & strip any undefined fields
       const approxPayload = stripUndefinedDeep({
@@ -2715,19 +2884,23 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
           console.warn('Activity log write skipped:', logErr);
         }
 
-        setDraft((prev) => ({
-          ...prev,
-          ...approxPayload,
-          has_external_media: hasExternalMedia,
-          ...(targetStatus === 'FINAL'
-            ? {
-                revision_note: undefined,
-                revision_requested_by: undefined,
-                revision_requested_by_email: undefined,
-                revision_requested_at: undefined,
-              }
-            : {}),
-        }));
+        setDraft((prev) => {
+          const savedState: EditorFormState = {
+            ...prev,
+            ...approxPayload,
+            has_external_media: hasExternalMedia,
+            ...(targetStatus === 'FINAL'
+              ? {
+                  revision_note: undefined,
+                  revision_requested_by: undefined,
+                  revision_requested_by_email: undefined,
+                  revision_requested_at: undefined,
+                }
+              : {}),
+          };
+          loadedBaselineRef.current = buildBaSaveBaseline(savedState);
+          return savedState;
+        });
 
         let notifStats = { inAppCount: 0, emailSentCount: 0, emailFailedCount: 0 };
         if (targetStatus === 'FINAL') {
@@ -2821,14 +2994,18 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
           console.warn('Activity log write skipped:', logErr);
         }
 
-        setDraft((prev) => ({
-          ...prev,
-          id: newDocRef.id,
-          authorId: uid,
-          created_by: currentUserName,
-          ...approxPayload,
-          has_external_media: hasExternalMedia,
-        }));
+        setDraft((prev) => {
+          const savedState: EditorFormState = {
+            ...prev,
+            id: newDocRef.id,
+            authorId: uid,
+            created_by: currentUserName,
+            ...approxPayload,
+            has_external_media: hasExternalMedia,
+          };
+          loadedBaselineRef.current = buildBaSaveBaseline(savedState);
+          return savedState;
+        });
 
         let notifStats = { inAppCount: 0, emailSentCount: 0, emailFailedCount: 0 };
         if (targetStatus === 'FINAL') {
@@ -5922,20 +6099,20 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
         </div>
       )}
 
-      {/* Konfirmasi Simpan Perubahan BA & Reset Tanda Tangan */}
+      {/* Konfirmasi Simpan Perubahan BA & Pilihan Tanda Tangan */}
       {saveConfirmModal && (
         <div className="no-print fixed inset-0 z-[215] flex items-center justify-center bg-black/55 p-4">
           <div className="bg-[var(--bg-surface)] border border-[var(--border-color)] rounded-xl max-w-md w-full p-5 shadow-2xl space-y-4">
             <div className="flex items-center justify-between border-b border-[var(--border-color)] pb-2.5">
               <div className="flex items-center gap-2">
-                {saveConfirmModal.signedSigners.length > 0 ? (
+                {saveConfirmModal.signedSigners.length > 0 && saveConfirmModal.hasContentChanges ? (
                   <AlertTriangle className="w-5 h-5 text-amber-500 shrink-0" />
                 ) : (
                   <FileText className="w-5 h-5 text-[var(--accent-color)] shrink-0" />
                 )}
                 <h3 className="text-base font-bold text-[var(--text-primary)]">
-                  {saveConfirmModal.signedSigners.length > 0
-                    ? 'Konfirmasi Simpan & Reset Tanda Tangan'
+                  {saveConfirmModal.signedSigners.length > 0 && saveConfirmModal.hasContentChanges
+                    ? 'Konfirmasi Simpan Perubahan BA'
                     : draft.sequence_number > 0
                     ? 'Konfirmasi Simpan Perubahan'
                     : 'Konfirmasi Terbitkan Berita Acara'}
@@ -5977,13 +6154,19 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
                     </li>
                   ))}
                 </ul>
-                <p className="text-[var(--text-secondary)] leading-relaxed pt-1">
-                  Menyimpan perubahan akan <strong>me-reset seluruh tanda tangan</strong> yang sudah
-                  ada
-                  {saveConfirmModal.targetStatus === 'FINAL'
-                    ? ' dan mengirimkan kembali notifikasi permintaan tanda tangan kepada seluruh penandatangan terdaftar.'
-                    : ' pada draft ini.'}
-                </p>
+                {saveConfirmModal.hasContentChanges ? (
+                  <p className="text-[var(--text-secondary)] leading-relaxed pt-1">
+                    Anda mengubah isi dokumen. Pilih <strong>Simpan Tanpa Reset TTD</strong> untuk
+                    mempertahankan tanda tangan di atas, atau{' '}
+                    <strong>Reset &amp; Minta TTD Ulang</strong> bila perubahan substansi perlu
+                    disetujui ulang.
+                  </p>
+                ) : (
+                  <p className="text-[var(--text-secondary)] leading-relaxed pt-1">
+                    Tanda tangan digital yang sudah ada akan{' '}
+                    <strong>tetap dipertahankan</strong> saat Berita Acara diterbitkan.
+                  </p>
+                )}
               </div>
             ) : (
               <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
@@ -5991,14 +6174,15 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
                   ? 'Apakah Anda yakin ingin menyimpan perubahan pada Berita Acara ini?'
                   : 'Apakah Anda yakin ingin menyimpan dan menerbitkan Berita Acara ini?'}
                 {saveConfirmModal.targetStatus === 'FINAL' &&
-                draft.signers.some((s) => Boolean(s.user_email))
+                draft.signers.some((s) => Boolean(s.user_email) && !s.signed_at)
                   ? ' Notifikasi permintaan tanda tangan akan dikirim ke penandatangan terdaftar yang belum menandatangani.'
                   : ''}
               </p>
             )}
 
             {saveConfirmModal.targetStatus === 'FINAL' &&
-              draft.signers.some((s) => Boolean(s.user_email)) && (
+              (draft.signers.some((s) => Boolean(s.user_email) && !s.signed_at) ||
+                (saveConfirmModal.signedSigners.length > 0 && saveConfirmModal.hasContentChanges)) && (
                 <label className="flex items-start gap-2.5 p-2.5 rounded-lg border border-[var(--border-color)] bg-[var(--bg-body)] cursor-pointer select-none">
                   <input
                     type="checkbox"
@@ -6013,7 +6197,7 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
                 </label>
               )}
 
-            <div className="flex justify-end gap-2 pt-2 border-t border-[var(--border-color)]">
+            <div className="flex flex-wrap justify-end gap-2 pt-2 border-t border-[var(--border-color)]">
               <button
                 type="button"
                 onClick={() => setSaveConfirmModal(null)}
@@ -6022,30 +6206,44 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
               >
                 Batal
               </button>
+              {saveConfirmModal.signedSigners.length > 0 && saveConfirmModal.hasContentChanges && (
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const { targetStatus } = saveConfirmModal;
+                    const useEmail = sendEmailOnSave;
+                    setSaveConfirmModal(null);
+                    await executeSaveBa(targetStatus, true, useEmail);
+                  }}
+                  disabled={isSaving}
+                  className="bg-amber-600 hover:bg-amber-700 text-white rounded font-medium text-xs py-1.5 px-3.5 inline-flex items-center gap-1.5 transition-colors"
+                >
+                  {isSaving ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <AlertTriangle className="w-3.5 h-3.5" />
+                  )}
+                  Reset &amp; Minta TTD Ulang
+                </button>
+              )}
               <button
                 type="button"
                 onClick={async () => {
-                  const { targetStatus, signedSigners } = saveConfirmModal;
+                  const { targetStatus } = saveConfirmModal;
                   const useEmail = sendEmailOnSave;
                   setSaveConfirmModal(null);
-                  await executeSaveBa(targetStatus, signedSigners.length > 0, useEmail);
+                  await executeSaveBa(targetStatus, false, useEmail);
                 }}
                 disabled={isSaving}
-                className={`${
-                  saveConfirmModal.signedSigners.length > 0
-                    ? 'bg-amber-600 hover:bg-amber-700 text-white rounded font-medium'
-                    : 'btn-primary'
-                } text-xs py-1.5 px-4 inline-flex items-center gap-1.5 transition-colors`}
+                className="btn-primary text-xs py-1.5 px-4 inline-flex items-center gap-1.5 transition-colors"
               >
                 {isSaving ? (
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                ) : saveConfirmModal.signedSigners.length > 0 ? (
-                  <AlertTriangle className="w-3.5 h-3.5" />
                 ) : (
                   <Save className="w-3.5 h-3.5" />
                 )}
                 {saveConfirmModal.signedSigners.length > 0
-                  ? 'Ya, Simpan & Reset TTD'
+                  ? 'Simpan Tanpa Reset TTD'
                   : 'Ya, Simpan Perubahan'}
               </button>
             </div>

@@ -6,6 +6,7 @@ import { User as AppUser, Task, BackupConfig } from '../types';
 import { apiFetch } from '../apiInterceptor';
 import toast from 'react-hot-toast';
 import DigitalSignatureModal from './DigitalSignatureModal';
+import { APP_BUILT_AT, APP_DISPLAY_VERSION } from '../utils/appVersion';
 
 interface SettingsViewProps {
   users: AppUser[];
@@ -356,10 +357,10 @@ export default function SettingsView({
                     <div>
                       <h3 className="text-sm font-semibold text-[var(--text-primary)] flex items-center gap-1.5">
                         <ShieldCheck className="w-4 h-4 text-emerald-500" />
-                        Tanda Tangan Digital (ICSystem Certified)
+                        Tanda Tangan Digital
                       </h3>
                       <p className="text-xs text-[var(--text-muted)] mt-0.5">
-                        Simpan tanda tangan digital pribadi untuk menandatangani dokumen Berita Acara secara resmi.
+                        Simpan tanda tangan pribadi untuk membubuhkan tanda tangan pada dokumen Berita Acara.
                       </p>
                     </div>
                     <button
@@ -400,6 +401,23 @@ export default function SettingsView({
                     currentSignature={myDigitalSignature}
                   />
                 )}
+
+                <div className="pt-4 border-t border-[var(--border-color)] flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--text-muted)]">
+                  <span>Versi Aplikasi</span>
+                  <span className="font-mono text-[var(--text-secondary)]">
+                    {APP_DISPLAY_VERSION}
+                    {APP_BUILT_AT
+                      ? ` • ${new Date(APP_BUILT_AT).toLocaleString('id-ID', {
+                          day: 'numeric',
+                          month: 'short',
+                          year: 'numeric',
+                          hour: '2-digit',
+                          minute: '2-digit',
+                          timeZone: 'Asia/Jakarta',
+                        })} WIB`
+                      : ''}
+                  </span>
+                </div>
               </div>
             )}
 

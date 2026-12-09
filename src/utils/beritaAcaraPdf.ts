@@ -464,9 +464,9 @@ export async function exportBeritaAcaraToPdf(
         const sPct = Math.min(180, Math.max(60, Number(s.signature_scale) || globalScale));
         return Math.max(maxS, sPct / 100);
       }, 1);
-      const baseBoxH = hasCertifiedInRow ? 11.5 : 14;
+      const baseBoxH = hasCertifiedInRow ? 12.5 : 14;
       const extraBoxH = Math.max(0, (maxScaleInRow - 1) * baseBoxH);
-      const rowHeight = (hasCertifiedInRow ? 39 : 33) + extraBoxH;
+      const rowHeight = (hasCertifiedInRow ? 35 : 33) + extraBoxH;
       y = ensureSpace(y, rowHeight);
 
       const rowTotalW = rowSigners.length * signerColW + Math.max(0, rowSigners.length - 1) * signerColGap;
@@ -500,39 +500,17 @@ export async function exportBeritaAcaraToPdf(
         });
 
         if (isCertified && signer.signature_image) {
-          const badgeBoxW = Math.min(48, signerColW - 2);
-          const badgeLeftX = colCenterX - badgeBoxW / 2;
-          const badgeRightX = colCenterX + badgeBoxW / 2;
-          const badgeY = y + 4.2;
-
-          // Left watermark: green shield circle + ICSystem
-          doc.setFillColor(16, 185, 129);
-          doc.circle(badgeLeftX + 1.5, badgeY - 0.8, 1.4, 'F');
-          doc.setFont('helvetica', 'bold');
-          doc.setFontSize(6.5);
-          doc.setTextColor(15, 23, 42);
-          doc.text('ICSystem', badgeLeftX + 3.6, badgeY);
-
-          // Right watermark: navy seal + CERTIFIED
-          doc.setFont('helvetica', 'bold');
-          doc.setFontSize(6);
-          const certLabelW = doc.getTextWidth('CERTIFIED');
-          doc.setFillColor(15, 23, 42);
-          doc.circle(badgeRightX - certLabelW - 2.3, badgeY - 0.8, 1.3, 'F');
-          doc.setTextColor(15, 23, 42);
-          doc.text('CERTIFIED', badgeRightX, badgeY, { align: 'right' });
-
           // Signature image centered with custom scale & offset
-          const certAreaH = 11.5 * Math.max(1, maxScaleInRow);
+          const certAreaH = 12.5 * Math.max(1, maxScaleInRow);
           const sigImg = await loadImageForPdf(signer.signature_image);
           if (sigImg) {
             const maxSigW = Math.min(signerColW - 2, 34 * sFactor);
-            const maxSigH = 11.5 * sFactor;
+            const maxSigH = 12.5 * sFactor;
             const sRatio = Math.min(maxSigW / sigImg.width, maxSigH / sigImg.height);
             const sW = sigImg.width * sRatio;
             const sH = sigImg.height * sRatio;
             const sX = colCenterX - sW / 2 + dxMm;
-            const sY = y + 6.5 + (certAreaH - sH) / 2 + dyMm;
+            const sY = y + 2 + (certAreaH - sH) / 2 + dyMm;
             doc.addImage(sigImg.dataUrl, sigImg.format, sX, sY, sW, sH);
           }
 
@@ -543,7 +521,7 @@ export async function exportBeritaAcaraToPdf(
           doc.text(
             `Signed: ${signer.signed_at_display || '-'}`,
             colCenterX,
-            y + 21.2 + extraBoxH,
+            y + 17.2 + extraBoxH,
             { align: 'center', maxWidth: signerColW + 4 }
           );
         } else if (signer.signature_image) {
@@ -563,7 +541,7 @@ export async function exportBeritaAcaraToPdf(
         }
 
         // Signer name (underlined)
-        const nameY = (hasCertifiedInRow ? y + 26.2 : y + 20) + extraBoxH;
+        const nameY = (hasCertifiedInRow ? y + 22.2 : y + 20) + extraBoxH;
         const displayName = signer.name || '................................';
         doc.setFont('helvetica', 'bold');
         doc.setFontSize(9.2);

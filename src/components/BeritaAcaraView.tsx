@@ -2282,7 +2282,7 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
         ...prev,
         signers: applySignatureToSignersList(prev.signers),
       }));
-      toast.success('Tanda tangan digital ICSystem Certified diterapkan pada draft.');
+      toast.success('Tanda tangan diterapkan pada draft.');
       return;
     }
 
@@ -2406,7 +2406,7 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
           task_id: draft.id,
           user: currentUserName,
           action: 'Signed Berita Acara',
-          details: `${draft.ba_number} (ICSystem Certified • ${formattedTimestamp})`,
+          details: `${draft.ba_number} (${formattedTimestamp})`,
           created_at: serverTimestamp(),
         });
       } catch (logErr) {
@@ -2436,7 +2436,7 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
             {
               recipient: draft.created_by,
               title: `BA ${draft.ba_number} Ditandatangani`,
-              message: `${currentUserName} telah menandatangani Berita Acara ${draft.ba_number} secara digital (ICSystem Certified).`,
+              message: `${currentUserName} telah menandatangani Berita Acara ${draft.ba_number}.`,
               type: 'Berita Acara',
               ba_id: draft.id,
               ba_number: draft.ba_number,
@@ -2521,7 +2521,7 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
       toast.success(
         allSignedNow
           ? 'Berita Acara berhasil ditandatangani & langsung tersimpan — Seluruh TTD digital (100%) kini lengkap!'
-          : 'Berita Acara berhasil ditandatangani & langsung tersimpan (ICSystem Certified).'
+          : 'Berita Acara berhasil ditandatangani & langsung tersimpan.'
       );
     } catch (err: any) {
       console.error('Failed to digitally sign BA:', err);
@@ -5050,7 +5050,7 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
                           (isSignedCertified ? (
                             <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold badge-success">
                               <CheckCircle2 className="w-3 h-3" />
-                              ICSystem Certified
+                              Sudah TTD
                             </span>
                           ) : (
                             <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold badge-warning">
@@ -5798,7 +5798,7 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
               <div className="no-print max-w-[794px] mx-auto mb-3 bg-emerald-500/10 border border-emerald-500/30 rounded-lg px-4 py-2 flex items-center gap-2">
                 <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
                 <p className="text-xs font-medium text-emerald-700 dark:text-emerald-300">
-                  Anda telah menandatangani Berita Acara ini secara digital (ICSystem Certified).
+                  Anda telah menandatangani Berita Acara ini.
                 </p>
               </div>
             )}
@@ -6025,22 +6025,6 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
             </div>
 
             <div className="border border-[var(--border-color)] rounded-lg p-3 bg-white text-gray-900 flex flex-col items-center text-center">
-              <div className="w-full max-w-[210px] flex items-center justify-between gap-2 px-1 mb-1">
-                <span className="inline-flex items-center gap-1">
-                  <span className="w-3 h-3 rounded-full bg-emerald-500 text-white inline-flex items-center justify-center text-[8px] font-bold">
-                    ✓
-                  </span>
-                  <span className="text-[9px] font-extrabold text-[#0F172A]">ICSystem</span>
-                </span>
-                <span className="inline-flex items-center gap-1">
-                  <span className="w-2.5 h-2.5 rounded-full bg-[#0F172A] text-white inline-flex items-center justify-center text-[7px] font-bold">
-                    ✓
-                  </span>
-                  <span className="text-[8px] font-bold tracking-wider text-[#0F172A]">
-                    CERTIFIED
-                  </span>
-                </span>
-              </div>
               <div className="w-[140px] h-[42px] flex items-center justify-center my-1 overflow-hidden">
                 <img
                   src={myDigitalSignature}

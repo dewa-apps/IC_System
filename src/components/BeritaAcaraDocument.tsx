@@ -371,9 +371,9 @@ export default function BeritaAcaraDocument({
                         return Math.max(maxF, pct / 100);
                       }, 1);
                       const rowImgAreaH = rowHasCertified
-                        ? Math.max(44, Math.round(44 * rowMaxScaleFactor))
+                        ? Math.max(48, Math.round(48 * rowMaxScaleFactor))
                         : Math.max(62, Math.round(62 * rowMaxScaleFactor));
-                      const rowMiddleH = rowHasCertified ? rowImgAreaH + 34 : rowImgAreaH;
+                      const rowMiddleH = rowHasCertified ? rowImgAreaH + 18 : rowImgAreaH;
 
                       return (
                         <div
@@ -396,7 +396,7 @@ export default function BeritaAcaraDocument({
                               Math.max(-20, Number(signer.signature_offset_y) || 0)
                             );
 
-                            const certImgMaxH = Math.round(42 * sFactor);
+                            const certImgMaxH = Math.round(44 * sFactor);
                             const manualImgMaxH = Math.round(58 * sFactor);
                             const imgMaxW = Math.round(140 * sFactor);
 
@@ -417,53 +417,6 @@ export default function BeritaAcaraDocument({
                                 >
                                   {signer.is_certified && signer.signature_image ? (
                                     <div className="w-full max-w-[205px] flex flex-col items-center">
-                                      <div className="w-full flex items-center justify-between gap-2 px-1 mb-0.5">
-                                        <span className="inline-flex items-center gap-1">
-                                          <svg
-                                            width="11"
-                                            height="11"
-                                            viewBox="0 0 24 24"
-                                            fill="none"
-                                            aria-hidden="true"
-                                          >
-                                            <path
-                                              d="M12 2L4 5.5V11.5C4 16.8 7.4 21.6 12 23C16.6 21.6 20 16.8 20 11.5V5.5L12 2Z"
-                                              fill="#10B981"
-                                            />
-                                            <path
-                                              d="M8.8 12.2L11 14.4L15.4 9.7"
-                                              stroke="#FFFFFF"
-                                              strokeWidth="2.3"
-                                              strokeLinecap="round"
-                                              strokeLinejoin="round"
-                                            />
-                                          </svg>
-                                          <span className="text-[8.5px] font-extrabold tracking-tight text-[#0F172A]">
-                                            ICSystem
-                                          </span>
-                                        </span>
-                                        <span className="inline-flex items-center gap-1">
-                                          <svg
-                                            width="10"
-                                            height="10"
-                                            viewBox="0 0 24 24"
-                                            fill="none"
-                                            aria-hidden="true"
-                                          >
-                                            <circle cx="12" cy="12" r="10" fill="#0F172A" />
-                                            <path
-                                              d="M8.5 12.3L10.8 14.6L15.6 9.6"
-                                              stroke="#FFFFFF"
-                                              strokeWidth="2.3"
-                                              strokeLinecap="round"
-                                              strokeLinejoin="round"
-                                            />
-                                          </svg>
-                                          <span className="text-[8px] font-bold tracking-wider text-[#0F172A]">
-                                            CERTIFIED
-                                          </span>
-                                        </span>
-                                      </div>
                                       <div
                                         className="w-full flex items-center justify-center overflow-visible"
                                         style={{ height: `${rowImgAreaH}px` }}

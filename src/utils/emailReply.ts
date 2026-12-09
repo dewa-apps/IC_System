@@ -354,6 +354,15 @@ export interface BaSignatureEmailParams {
   appDirectUrl?: string;
 }
 
+export function formatBaEmailSignerRoleLabel(roleLabel?: string): string {
+  const cleaned = (roleLabel || '').trim().replace(/,+$/g, '').trim();
+  if (!cleaned) return 'Mengetahui';
+  const lower = cleaned.toLowerCase();
+  if (lower === 'dibuat oleh') return 'Pembuat BA';
+  if (lower === 'disetujui') return 'Penyetuju BA';
+  return cleaned;
+}
+
 export function buildBaSignatureEmailContent({
   baNumber,
   processName,
@@ -373,7 +382,7 @@ export function buildBaSignatureEmailContent({
   htmlBody: string;
 } {
   const safeRecipient = (recipientName || 'Bapak/Ibu').trim();
-  const safeRole = (roleLabel || 'Mengetahui').trim();
+  const safeRole = formatBaEmailSignerRoleLabel(roleLabel);
   const safeCreator = (creatorName || 'Pembuat BA').trim();
   const formattedDate = formatIndonesianDate(baDate);
   const targetUrl = (appDirectUrl || DASHBOARD_LINK_URL).trim();
@@ -596,7 +605,7 @@ export function buildBaCompletedEmailContent(params: {
     '',
     `Kepada Yth. ${safeCreator},`,
     '',
-    `Seluruh penandatangan terdaftar telah membubuhkan tanda tangan digital (ICSystem Certified) pada Berita Acara berikut:`,
+    `Seluruh penandatangan terdaftar telah membubuhkan tanda tangan pada Berita Acara berikut:`,
     `Nomor BA        : ${params.baNumber}`,
     `Proses / Subjek : ${params.processName || '-'} — ${params.subjectName || '-'}`,
     `Pihak Eksternal : ${params.externalPartyName || '-'}`,

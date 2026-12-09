@@ -89,6 +89,14 @@ import EmbedView from './components/EmbedView';
 import ReplyAllEmailModal from './components/ReplyAllEmailModal';
 import { hasTaskEmailMetadata, buildBaSignatureEmailContent } from './utils/emailReply';
 import { handleFirestoreError, OperationType } from './utils/firestoreError';
+import {
+  APP_BUILD_ID,
+  APP_DISPLAY_VERSION,
+  AppVersionInfo,
+  fetchLatestAppVersion,
+  formatShortBuildTag,
+  reloadToLatestAppVersion,
+} from './utils/appVersion';
 import Papa from 'papaparse';
 
 // Helper to strip HTML tags for line-clamp preview
@@ -1297,6 +1305,69 @@ export default function App() {
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, []);
+
+  // App Version Check (0 Firestore reads — fetches static version.json with cache: 'no-store')
+  const [latestAppVersion, setLatestAppVersion] = useState<AppVersionInfo | null>(null);
+  const [isUpdateModalOpen, setIsUpdateModalOpen] = useState(false);
+  const [isCheckingAppVersion, setIsCheckingAppVersion] = useState(false);
+  const [isReloadingAppVersion, setIsReloadingAppVersion] = useState(false);
+  const lastVersionCheckAtRef = useRef<number>(0);
+
+  const checkAppVersionUpdate = useCallback(async (manual = false) => {
+    const now = Date.now();
+    if (!manual && now - lastVersionCheckAtRef.current < 60_000) return;
+    lastVersionCheckAtRef.current = now;
+    if (manual) setIsCheckingAppVersion(true);
+    try {
+      const remote = await fetchLatestAppVersion();
+      if (remote && remote.buildId !== APP_BUILD_ID) {
+        setLatestAppVersion(remote);
+        setIsUpdateModalOpen(true);
+      } else if (manual) {
+        setLatestAppVersion(null);
+        toast.success(`Anda sudah menggunakan versi terbaru (${APP_DISPLAY_VERSION}).`);
+      }
+    } finally {
+      if (manual) setIsCheckingAppVersion(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    const initialTimer = window.setTimeout(() => {
+      void checkAppVersionUpdate(false);
+    }, 3000);
+    const intervalId = window.setInterval(() => {
+      void checkAppVersionUpdate(false);
+    }, 5 * 60 * 1000);
+
+    const handleFocusOrVisible = () => {
+      if (document.visibilityState === 'visible') {
+        void checkAppVersionUpdate(false);
+      }
+    };
+    window.addEventListener('focus', handleFocusOrVisible);
+    document.addEventListener('visibilitychange', handleFocusOrVisible);
+
+    // Also listen if Service Worker activates a newer controller in the background
+    let swCleanup: (() => void) | undefined;
+    if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+      const handleControllerChange = () => {
+        void checkAppVersionUpdate(false);
+      };
+      navigator.serviceWorker.addEventListener('controllerchange', handleControllerChange);
+      swCleanup = () => {
+        navigator.serviceWorker.removeEventListener('controllerchange', handleControllerChange);
+      };
+    }
+
+    return () => {
+      window.clearTimeout(initialTimer);
+      window.clearInterval(intervalId);
+      window.removeEventListener('focus', handleFocusOrVisible);
+      document.removeEventListener('visibilitychange', handleFocusOrVisible);
+      swCleanup?.();
+    };
+  }, [checkAppVersionUpdate]);
 
   // Pagination, Sort, Filter states
   const [currentPage, setCurrentPage] = useState(1);
@@ -3701,6 +3772,7 @@ export default function App() {
             <div className={`overflow-hidden transition-all duration-300 ${isSidebarCollapsed ? 'opacity-0 invisible w-0' : 'opacity-100 visible w-auto'}`}>
               <p className="text-sm font-medium truncate">{currentUserName}</p>
               <p className="text-[10px] text-[var(--text-sidebar-muted)] truncate">{currentUser?.email}</p>
+              <p className="text-[10px] font-mono text-[var(--text-sidebar-muted)]/80 truncate mt-0.5">{APP_DISPLAY_VERSION}</p>
             </div>
           </div>
         </div>
@@ -3721,18 +3793,42 @@ export default function App() {
               >
                 <Menu className="w-5 h-5" />
               </button>
-              <h2 className="text-lg font-bold text-[var(--text-primary)]">
-                {currentView === 'settings' ? 'Settings' 
-                  : currentView === 'reports' ? 'Reports' 
-                  : currentView === 'embeds' ? 'Dashboards'
-                  : currentView === 'audit' ? 'Audit Log' 
-                  : currentView === 'berita-acara' ? 'Berita Acara'
-                  : currentView === 'data-list-link' ? 'Data List Link'
-                  : currentView === 'data-list-jadwal' ? 'Data List Jadwal'
-                  : currentView === 'data-list-klaim' ? 'Data List Klaim'
-                  : currentView === 'data-list-warehouse' ? 'Data List Warehouse'
-                  : 'Tasks'}
-              </h2>
+              <div className="flex items-center gap-2.5">
+                <h2 className="text-lg font-bold text-[var(--text-primary)]">
+                  {currentView === 'settings' ? 'Settings' 
+                    : currentView === 'reports' ? 'Reports' 
+                    : currentView === 'embeds' ? 'Dashboards'
+                    : currentView === 'audit' ? 'Audit Log' 
+                    : currentView === 'berita-acara' ? 'Berita Acara'
+                    : currentView === 'data-list-link' ? 'Data List Link'
+                    : currentView === 'data-list-jadwal' ? 'Data List Jadwal'
+                    : currentView === 'data-list-klaim' ? 'Data List Klaim'
+                    : currentView === 'data-list-warehouse' ? 'Data List Warehouse'
+                    : 'Tasks'}
+                </h2>
+                {latestAppVersion ? (
+                  <button
+                    type="button"
+                    onClick={() => setIsUpdateModalOpen(true)}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-500/15 border border-amber-500/40 text-amber-700 dark:text-amber-300 text-[11px] font-semibold hover:bg-amber-500/25 transition-colors"
+                    title={`Versi baru tersedia: v${latestAppVersion.version} (${formatShortBuildTag(latestAppVersion.buildId)}). Klik untuk refresh.`}
+                  >
+                    <RefreshCw className="w-3 h-3" />
+                    <span className="hidden sm:inline">Update Tersedia</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => void checkAppVersionUpdate(true)}
+                    disabled={isCheckingAppVersion}
+                    className="hidden sm:inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-[var(--border-color)] bg-[var(--bg-secondary)] text-[10px] font-mono text-[var(--text-muted)] hover:text-[var(--text-primary)] transition-colors"
+                    title={`Versi aplikasi aktif: ${APP_DISPLAY_VERSION}. Klik untuk cek pembaruan.`}
+                  >
+                    {isCheckingAppVersion && <Loader2 className="w-2.5 h-2.5 animate-spin" />}
+                    {APP_DISPLAY_VERSION}
+                  </button>
+                )}
+              </div>
             </div>
             
             <div className="flex items-center gap-2 md:gap-4 flex-1 justify-end">
@@ -5626,6 +5722,83 @@ export default function App() {
           }
         }}
       />
+
+      {/* Popup Notifikasi Versi Aplikasi Terbaru */}
+      {isUpdateModalOpen && latestAppVersion && (
+        <div className="no-print fixed inset-0 z-[300] flex items-center justify-center bg-black/55 p-4">
+          <div className="bg-[var(--bg-surface)] border border-[var(--border-color)] rounded-xl max-w-md w-full p-5 shadow-2xl space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-lg bg-blue-500/15 text-blue-600 dark:text-blue-400 flex items-center justify-center shrink-0">
+                  <RefreshCw className="w-4 h-4" />
+                </div>
+                <div>
+                  <h3 className="text-base font-bold text-[var(--text-primary)]">
+                    Pembaruan Aplikasi Tersedia
+                  </h3>
+                  <p className="text-xs text-[var(--text-muted)]">
+                    Halaman Anda masih memuat versi lama
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsUpdateModalOpen(false)}
+                className="p-1 text-[var(--text-muted)] hover:text-[var(--text-primary)] rounded"
+                title="Tutup sementara"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="text-xs text-[var(--text-secondary)] space-y-2 leading-relaxed">
+              <p>
+                Versi terbaru IC System telah dirilis. Silakan muat ulang (refresh) halaman agar
+                seluruh fitur dan perbaikan terbaru berjalan dengan benar.
+              </p>
+              <div className="rounded-lg border border-[var(--border-color)] bg-[var(--bg-body)] p-2.5 space-y-1 font-mono text-[11px]">
+                <div className="flex items-center justify-between">
+                  <span className="text-[var(--text-muted)]">Versi saat ini:</span>
+                  <span className="text-[var(--text-primary)]">{APP_DISPLAY_VERSION}</span>
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-[var(--text-muted)]">Versi terbaru:</span>
+                  <span className="font-semibold text-emerald-600 dark:text-emerald-400">
+                    v{latestAppVersion.version} ({formatShortBuildTag(latestAppVersion.buildId)})
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-[var(--border-color)]">
+              <button
+                type="button"
+                onClick={() => setIsUpdateModalOpen(false)}
+                disabled={isReloadingAppVersion}
+                className="btn-secondary text-xs py-2 px-3"
+              >
+                Nanti
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setIsReloadingAppVersion(true);
+                  void reloadToLatestAppVersion();
+                }}
+                disabled={isReloadingAppVersion}
+                className="btn-primary text-xs py-2 px-4 inline-flex items-center gap-1.5"
+              >
+                {isReloadingAppVersion ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <RefreshCw className="w-3.5 h-3.5" />
+                )}
+                {isReloadingAppVersion ? 'Memuat Ulang...' : 'Refresh Halaman Sekarang'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

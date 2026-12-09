@@ -383,7 +383,7 @@ export default function DigitalSignatureModal({
             </div>
             <div>
               <h3 className="text-sm font-bold text-[var(--text-primary)]">
-                Tanda Tangan Digital (ICSystem Certified)
+                Tanda Tangan Digital
               </h3>
               <p className="text-[11px] text-[var(--text-muted)]">
                 {userName} ({userEmail})
@@ -513,26 +513,10 @@ export default function DigitalSignatureModal({
           {/* Watermark Preview Card + Size & Position Controls */}
           <div className="border border-[var(--border-color)] rounded-lg p-3 bg-[var(--bg-body)] space-y-3">
             <p className="text-[11px] font-semibold text-[var(--text-secondary)]">
-              Pratinjau Watermark Sertifikasi pada Dokumen BA:
+              Pratinjau Tanda Tangan pada Dokumen BA:
             </p>
             <div className="bg-white border border-gray-200 rounded p-3 flex flex-col items-center text-center max-w-[240px] mx-auto text-gray-900">
               <p className="text-[11px] mb-1">Disetujui,</p>
-              <div className="w-full flex items-center justify-between gap-2 px-1 mb-1">
-                <span className="inline-flex items-center gap-1">
-                  <span className="w-3 h-3 rounded-full bg-emerald-500 text-white inline-flex items-center justify-center text-[8px] font-bold">
-                    ✓
-                  </span>
-                  <span className="text-[9px] font-extrabold text-[#0F172A]">ICSystem</span>
-                </span>
-                <span className="inline-flex items-center gap-1">
-                  <span className="w-2.5 h-2.5 rounded-full bg-[#0F172A] text-white inline-flex items-center justify-center text-[7px] font-bold">
-                    ✓
-                  </span>
-                  <span className="text-[8px] font-bold tracking-wider text-[#0F172A]">
-                    CERTIFIED
-                  </span>
-                </span>
-              </div>
               <div className="w-[140px] h-[42px] flex items-center justify-center overflow-hidden my-0.5">
                 {previewImg ? (
                   <img

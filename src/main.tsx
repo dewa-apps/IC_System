@@ -5,6 +5,7 @@ import App from './App.tsx';
 import './index.css';
 import { auth, isFirebaseConfigured, signInWithGoogle } from './firebase';
 import { onAuthStateChanged, User } from 'firebase/auth';
+import { APP_DISPLAY_VERSION } from './utils/appVersion';
 
 function Root() {
   const [user, setUser] = useState<User | null>(null);
@@ -95,8 +96,9 @@ function Root() {
             Continue with Google
           </button>
           
-          <div className="mt-8 text-xs text-[var(--text-muted)]">
-            Secure access via Google Workspace
+          <div className="mt-8 text-xs text-[var(--text-muted)] space-y-1">
+            <div>Secure access via Google Workspace</div>
+            <div className="font-mono text-[11px] opacity-80">{APP_DISPLAY_VERSION}</div>
           </div>
         </div>
       </div>

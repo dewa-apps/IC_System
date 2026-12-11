@@ -100,6 +100,7 @@ import {
   Plus,
   Printer,
   Save,
+  Search,
   Send,
   ShieldCheck,
   Sparkles,
@@ -120,6 +121,8 @@ interface BeritaAcaraViewProps {
   baList: BeritaAcara[];
   users?: AppUser[];
   dataKlaim?: DataListKlaim[];
+  onLoadKlaimOptions?: () => Promise<void> | void;
+  isLoadingKlaimOptions?: boolean;
   baProcessOptions?: string[];
   baSubjectOptions?: BeritaAcaraDropdownOption[];
   baExternalPartyOptions?: BeritaAcaraDropdownOption[];
@@ -233,6 +236,8 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
   baList,
   users = [],
   dataKlaim = [],
+  onLoadKlaimOptions,
+  isLoadingKlaimOptions = false,
   baProcessOptions = [],
   baSubjectOptions = [],
   baExternalPartyOptions = [],
@@ -254,6 +259,36 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
   const [draft, setDraft] = useState<EditorFormState>(createEmptyDraft);
   const [emailSubjectEditedManually, setEmailSubjectEditedManually] = useState(false);
   const [showAdvancedTexts, setShowAdvancedTexts] = useState(false);
+  const [klaimSearchText, setKlaimSearchText] = useState('');
+  const [isKlaimPickerOpen, setIsKlaimPickerOpen] = useState(false);
+  const klaimPickerRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!isKlaimPickerOpen) return;
+    const handleOutside = (e: MouseEvent) => {
+      if (klaimPickerRef.current && !klaimPickerRef.current.contains(e.target as Node)) {
+        setIsKlaimPickerOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutside);
+    return () => document.removeEventListener('mousedown', handleOutside);
+  }, [isKlaimPickerOpen]);
+
+  const filteredKlaimOptions = useMemo(() => {
+    const q = klaimSearchText.trim().toLowerCase();
+    const list = q
+      ? dataKlaim.filter(
+          (k) =>
+            (k.display_id || '').toLowerCase().includes(q) ||
+            (k.whp_name || '').toLowerCase().includes(q) ||
+            (k.subject_email || '').toLowerCase().includes(q) ||
+            (k.partner || '').toLowerCase().includes(q) ||
+            (k.invoice_no || '').toLowerCase().includes(q) ||
+            (k.claim_type || '').toLowerCase().includes(q)
+        )
+      : dataKlaim;
+    return list.slice(0, 40);
+  }, [dataKlaim, klaimSearchText]);
 
   // Add dropdown option popup modal state
   const [addOptionModal, setAddOptionModal] = useState<{
@@ -4398,50 +4433,161 @@ const BeritaAcaraView = forwardRef<BeritaAcaraViewRef, BeritaAcaraViewProps>(({
                 </div>
               )}
 
-              {dataKlaim.length > 0 && (
-                <div>
-                  <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1 flex items-center gap-1">
-                    <Link2 className="w-3 h-3" /> Tautkan ke Data List Klaim (Opsional)
-                  </label>
-                  <div className="flex items-center gap-1.5">
-                    <select
-                      value={draft.linked_klaim_id || ''}
-                      onChange={(e) => {
-                        const kid = e.target.value;
-                        const matched = dataKlaim.find((k) => k.id === kid);
-                        setDraft((prev) => ({
-                          ...prev,
-                          linked_klaim_id: matched ? matched.id : undefined,
-                          linked_klaim_display_id: matched
-                            ? matched.display_id || matched.invoice_no || matched.id
-                            : undefined,
-                        }));
-                      }}
-                      className="input-field py-1.5 text-xs flex-1 min-w-0"
-                    >
-                      <option value="">-- Tidak ada tautan Klaim --</option>
-                      {dataKlaim.map((k) => (
-                        <option key={k.id} value={k.id}>
-                          {k.display_id || 'Klaim'} — {k.whp_name} ({k.claim_type}
-                          {k.invoice_no ? ` • ${k.invoice_no}` : ''})
-                        </option>
-                      ))}
-                    </select>
-                    {draft.linked_klaim_id && onNavigateToLinkedSource && (
+              <div ref={klaimPickerRef} className="relative">
+                <label className="block text-xs font-medium text-[var(--text-secondary)] mb-1 flex items-center gap-1">
+                  <Link2 className="w-3 h-3" /> Tautkan ke Data List Klaim (Opsional)
+                </label>
+
+                {draft.linked_klaim_id && (
+                  <div className="mb-1.5 flex items-center justify-between gap-2 px-2.5 py-1.5 rounded border border-emerald-500/30 bg-emerald-500/10 text-xs">
+                    <div className="min-w-0 truncate">
+                      <span className="font-mono font-semibold text-emerald-700 dark:text-emerald-300">
+                        {draft.linked_klaim_display_id || draft.linked_klaim_id}
+                      </span>
+                      {(() => {
+                        const matched = dataKlaim.find((k) => k.id === draft.linked_klaim_id);
+                        if (!matched) return null;
+                        return (
+                          <span className="text-[var(--text-secondary)] ml-1.5">
+                            — {matched.whp_name || matched.partner || '-'}
+                            {matched.subject_email ? ` (${matched.subject_email})` : ''}
+                          </span>
+                        );
+                      })()}
+                    </div>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {onNavigateToLinkedSource && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onNavigateToLinkedSource('klaim', draft.linked_klaim_id!)
+                          }
+                          className="text-blue-600 dark:text-blue-400 hover:underline inline-flex items-center gap-0.5 text-[11px] font-medium"
+                        >
+                          Buka <ExternalLink className="w-3 h-3" />
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() =>
-                          onNavigateToLinkedSource('klaim', draft.linked_klaim_id!)
+                          setDraft((prev) => ({
+                            ...prev,
+                            linked_klaim_id: undefined,
+                            linked_klaim_display_id: undefined,
+                          }))
                         }
-                        className="btn-secondary p-1.5 border border-[var(--border-color)] text-[var(--accent-color)]"
-                        title="Buka Data List Klaim terkait"
+                        className="p-0.5 text-[var(--text-muted)] hover:text-red-500"
+                        title="Lepas tautan Klaim"
                       >
-                        <ExternalLink className="w-3.5 h-3.5" />
+                        <X className="w-3.5 h-3.5" />
                       </button>
+                    </div>
+                  </div>
+                )}
+
+                <div className="relative flex items-center">
+                  <Search className="w-3.5 h-3.5 text-[var(--text-muted)] absolute left-2.5 pointer-events-none" />
+                  <input
+                    type="text"
+                    value={klaimSearchText}
+                    onFocus={() => {
+                      setIsKlaimPickerOpen(true);
+                      if (dataKlaim.length === 0) {
+                        void onLoadKlaimOptions?.();
+                      }
+                    }}
+                    onChange={(e) => {
+                      setKlaimSearchText(e.target.value);
+                      if (!isKlaimPickerOpen) setIsKlaimPickerOpen(true);
+                      if (dataKlaim.length === 0) {
+                        void onLoadKlaimOptions?.();
+                      }
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Escape') setIsKlaimPickerOpen(false);
+                    }}
+                    placeholder="Cari ID Klaim / WHP Name / Subject Email..."
+                    className="input-field py-1.5 pl-8 pr-8 text-xs w-full"
+                  />
+                  {isLoadingKlaimOptions ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--accent-color)] absolute right-2.5" />
+                  ) : klaimSearchText ? (
+                    <button
+                      type="button"
+                      onClick={() => setKlaimSearchText('')}
+                      className="p-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)] absolute right-2"
+                      title="Bersihkan pencarian"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  ) : null}
+                </div>
+
+                {isKlaimPickerOpen && (
+                  <div className="absolute left-0 right-0 mt-1 z-30 bg-[var(--bg-surface)] border border-[var(--border-color)] rounded-lg shadow-xl max-h-60 overflow-y-auto">
+                    {isLoadingKlaimOptions && dataKlaim.length === 0 ? (
+                      <div className="px-3 py-4 text-center text-xs text-[var(--text-muted)] flex items-center justify-center gap-2">
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        Memuat data klaim...
+                      </div>
+                    ) : filteredKlaimOptions.length === 0 ? (
+                      <div className="px-3 py-4 text-center text-xs text-[var(--text-muted)]">
+                        {dataKlaim.length === 0
+                          ? 'Belum ada data klaim yang dimuat.'
+                          : 'Tidak ada klaim yang cocok dengan kata kunci.'}
+                      </div>
+                    ) : (
+                      <div className="divide-y divide-[var(--border-color)]">
+                        {filteredKlaimOptions.map((k) => {
+                          const isSelected = draft.linked_klaim_id === k.id;
+                          return (
+                            <button
+                              key={k.id}
+                              type="button"
+                              onClick={() => {
+                                setDraft((prev) => ({
+                                  ...prev,
+                                  linked_klaim_id: k.id,
+                                  linked_klaim_display_id:
+                                    k.display_id || k.invoice_no || k.id,
+                                }));
+                                setIsKlaimPickerOpen(false);
+                                setKlaimSearchText('');
+                              }}
+                              className={`w-full text-left px-3 py-2 hover:bg-[var(--bg-secondary)] transition-colors ${
+                                isSelected ? 'bg-[var(--accent-color)]/10' : ''
+                              }`}
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <div className="min-w-0 truncate text-xs font-medium text-[var(--text-primary)]">
+                                  <span className="font-mono font-semibold text-[var(--accent-color)]">
+                                    {k.display_id || 'Klaim'}
+                                  </span>
+                                  <span className="mx-1.5 text-[var(--text-muted)]">•</span>
+                                  <span>{k.whp_name || k.partner || '-'}</span>
+                                </div>
+                                <span className="shrink-0 text-[10px] px-1.5 py-0.5 rounded bg-[var(--bg-secondary)] border border-[var(--border-color)] text-[var(--text-secondary)]">
+                                  {k.status}
+                                </span>
+                              </div>
+                              <div className="text-[11px] text-[var(--text-muted)] truncate mt-0.5">
+                                {k.subject_email ? `Email: ${k.subject_email} • ` : ''}
+                                {k.claim_type || '-'}
+                                {k.invoice_no ? ` • Inv: ${k.invoice_no}` : ''}
+                              </div>
+                            </button>
+                          );
+                        })}
+                        {dataKlaim.length > 40 && !klaimSearchText.trim() && (
+                          <div className="px-3 py-1.5 text-[10px] text-center text-[var(--text-muted)] bg-[var(--bg-body)]">
+                            Menampilkan 40 klaim teratas. Ketik ID Klaim, WHP Name, atau Subject Email untuk mencari lebih spesifik.
+                          </div>
+                        )}
+                      </div>
                     )}
                   </div>
-                </div>
-              )}
+                )}
+              </div>
             </div>
           </section>
 

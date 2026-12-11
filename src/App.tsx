@@ -1741,6 +1741,7 @@ export default function App() {
       hasMoreLinksRef.current = false;
       hasMoreJadwalRef.current = false;
       hasMoreKlaimRef.current = false;
+      klaimPickerLoadedRef.current = false;
       setActivatedModules({
         links: false,
         jadwal: false,
@@ -1797,7 +1798,6 @@ export default function App() {
       if (currentView === 'data-list-klaim' || shouldAutoBackupKlaim) enable('klaim');
       if (currentView === 'berita-acara' || pendingOpenBaId || pendingBaPrefill) {
         enable('beritaAcara');
-        enable('klaim');
         enable('signature');
       }
       if (currentView === 'audit') {
@@ -2564,6 +2564,37 @@ export default function App() {
     setPendingBaPrefill(prefill);
     setCurrentView('berita-acara');
   };
+
+  const klaimPickerLoadedRef = useRef(false);
+  const [isLoadingKlaimForPicker, setIsLoadingKlaimForPicker] = useState(false);
+
+  const loadKlaimForPicker = useCallback(async () => {
+    if (
+      !currentUserUid ||
+      activatedModules.klaim ||
+      klaimPickerLoadedRef.current ||
+      dataKlaim.length > 0
+    ) {
+      return;
+    }
+    setIsLoadingKlaimForPicker(true);
+    try {
+      const snap = await getDocs(query(collection(db, 'data_list_klaim'), limit(1000)));
+      const list = snap.docs.map((d) => ({ id: d.id, ...d.data() })) as DataListKlaim[];
+      klaimPickerLoadedRef.current = true;
+      setDataKlaim((prev) => (prev.length > 0 ? prev : list));
+    } catch (err) {
+      console.warn('Failed to load Klaim options for BA picker:', err);
+    } finally {
+      setIsLoadingKlaimForPicker(false);
+    }
+  }, [currentUserUid, activatedModules.klaim, dataKlaim.length]);
+
+  const handleOpenBaFromKlaim = useCallback((baId: string) => {
+    if (!baId) return;
+    setCurrentView('berita-acara');
+    setPendingOpenBaId(baId);
+  }, []);
 
   const handleNavigateToLinkedSource = async (
     sourceType: BeritaAcaraLinkedSourceType,
@@ -4435,6 +4466,8 @@ export default function App() {
             baList={dataBeritaAcara}
             users={users}
             dataKlaim={dataKlaim}
+            onLoadKlaimOptions={loadKlaimForPicker}
+            isLoadingKlaimOptions={isLoadingKlaimForPicker}
             baProcessOptions={metadataOptions.ba_processes}
             baSubjectOptions={metadataOptions.ba_subjects}
             baExternalPartyOptions={metadataOptions.ba_external_parties}
@@ -4486,10 +4519,12 @@ export default function App() {
           <DataListKlaimView
             ref={dataListKlaimRef}
             dataKlaim={dataKlaim}
+            dataBeritaAcara={dataBeritaAcara}
             searchQuery={searchQuery}
             onClearSearch={() => setSearchQuery('')}
             metadataOptions={metadataOptions}
             onCreateBa={handleCreateBaFromKlaim}
+            onOpenBa={handleOpenBaFromKlaim}
           />
         ) : currentView === 'data-list-warehouse' ? (
           <DataListWarehouseView

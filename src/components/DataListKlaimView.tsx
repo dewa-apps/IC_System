@@ -1,10 +1,10 @@
-import React, { useState, useMemo, forwardRef, useImperativeHandle, useRef, useEffect } from 'react';
-import { DataListKlaim, Attachment, ActivityLog } from '../types';
-import { collection, addDoc, updateDoc, deleteDoc, doc, serverTimestamp, setDoc, arrayUnion } from 'firebase/firestore';
+import React, { useState, useMemo, forwardRef, useImperativeHandle, useRef, useEffect, useCallback } from 'react';
+import { DataListKlaim, Attachment, ActivityLog, BeritaAcara } from '../types';
+import { collection, addDoc, updateDoc, deleteDoc, doc, serverTimestamp, setDoc, arrayUnion, query, where, orderBy, limit, getDocs } from 'firebase/firestore';
 import { db, auth } from '../firebase';
-import { Search, Plus, Trash2, Edit2, ExternalLink, ChevronUp, ChevronDown, ListIcon, X, ChevronLeft, ChevronRight, Filter, Upload, Loader2, Calendar, FileText, Image as ImageIcon, FileSpreadsheet, File as FileIcon, BarChart3, Download } from 'lucide-react';
+import { Search, Plus, Trash2, Edit2, ExternalLink, ChevronUp, ChevronDown, ListIcon, X, ChevronLeft, ChevronRight, Filter, Upload, Loader2, Calendar, FileText, Image as ImageIcon, FileSpreadsheet, File as FileIcon, BarChart3, Download, RefreshCw } from 'lucide-react';
 import toast from 'react-hot-toast';
-import { apiFetch } from '../apiInterceptor';
+import { apiFetch, formatDoc } from '../apiInterceptor';
 import { StatusDropdown, getStatusBadgeClass } from './StatusDropdown';
 
 export interface DataListKlaimViewRef {
@@ -23,6 +23,7 @@ const STATUS_OPTIONS = [
 
 interface DataListKlaimViewProps {
   dataKlaim: DataListKlaim[];
+  dataBeritaAcara?: BeritaAcara[];
   searchQuery: string;
   onClearSearch?: () => void;
   metadataOptions: {
@@ -32,6 +33,7 @@ interface DataListKlaimViewProps {
     subsidiary: string[];
   };
   onCreateBa?: (klaim: DataListKlaim) => void;
+  onOpenBa?: (baId: string) => void;
 }
 
 const getPageNumbers = (current: number, total: number) => {
@@ -67,7 +69,7 @@ const formatDateSafely = (dateVal: any, isTime: boolean = false) => {
   }
 };
 
-const DataListKlaimView = forwardRef<DataListKlaimViewRef, DataListKlaimViewProps>(({ dataKlaim, searchQuery, onClearSearch, metadataOptions, onCreateBa }, ref) => {
+const DataListKlaimView = forwardRef<DataListKlaimViewRef, DataListKlaimViewProps>(({ dataKlaim, dataBeritaAcara = [], searchQuery, onClearSearch, metadataOptions, onCreateBa, onOpenBa }, ref) => {
   // Filters
   const [selectedTypes, setSelectedTypes] = useState<string[]>([]);
   const [selectedStatus, setSelectedStatus] = useState<string[]>([]);
@@ -344,6 +346,106 @@ const DataListKlaimView = forwardRef<DataListKlaimViewRef, DataListKlaimViewProp
       console.error("Failed to fetch activities", err);
     }
   };
+
+  // Linked Berita Acara lookup (0 extra reads when dataBeritaAcara is already in memory, otherwise bounded 1-query lookup on modal open)
+  const [linkedBasForModal, setLinkedBasForModal] = useState<BeritaAcara[]>([]);
+  const [isLoadingLinkedBas, setIsLoadingLinkedBas] = useState(false);
+  const linkedBaCacheRef = useRef<Map<string, BeritaAcara[]>>(new Map());
+  const fallbackAllBaRef = useRef<BeritaAcara[] | null>(null);
+  const [linkedBaRenderTick, setLinkedBaRenderTick] = useState(0);
+
+  const matchLinkedBasForKlaim = useCallback((list: BeritaAcara[], klaimId: string): BeritaAcara[] => {
+    return list.filter(
+      (ba) =>
+        ba.linked_klaim_id === klaimId ||
+        (ba.linked_source_type === 'klaim' && ba.linked_source_id === klaimId)
+    );
+  }, []);
+
+  const getInMemoryLinkedBas = useCallback(
+    (klaimId: string): BeritaAcara[] => {
+      if (dataBeritaAcara.length > 0) {
+        return matchLinkedBasForKlaim(dataBeritaAcara, klaimId);
+      }
+      if (fallbackAllBaRef.current) {
+        return matchLinkedBasForKlaim(fallbackAllBaRef.current, klaimId);
+      }
+      return linkedBaCacheRef.current.get(klaimId) || [];
+    },
+    [dataBeritaAcara, matchLinkedBasForKlaim, linkedBaRenderTick]
+  );
+
+  const loadLinkedBasForKlaim = useCallback(
+    async (klaimId: string, force = false) => {
+      if (!klaimId) {
+        setLinkedBasForModal([]);
+        return;
+      }
+      if (!force) {
+        if (dataBeritaAcara.length > 0) {
+          setLinkedBasForModal(matchLinkedBasForKlaim(dataBeritaAcara, klaimId));
+          return;
+        }
+        if (fallbackAllBaRef.current) {
+          setLinkedBasForModal(matchLinkedBasForKlaim(fallbackAllBaRef.current, klaimId));
+          return;
+        }
+        if (linkedBaCacheRef.current.has(klaimId)) {
+          setLinkedBasForModal(linkedBaCacheRef.current.get(klaimId) || []);
+          return;
+        }
+      }
+
+      setIsLoadingLinkedBas(true);
+      try {
+        if (force && dataBeritaAcara.length > 0) {
+          setLinkedBasForModal(matchLinkedBasForKlaim(dataBeritaAcara, klaimId));
+          return;
+        }
+        const q = query(
+          collection(db, 'berita_acara'),
+          where('linked_klaim_id', '==', klaimId),
+          limit(20)
+        );
+        const snap = await getDocs(q);
+        const matches = snap.docs.map(formatDoc) as BeritaAcara[];
+        linkedBaCacheRef.current.set(klaimId, matches);
+        setLinkedBasForModal(matches);
+        setLinkedBaRenderTick((t) => t + 1);
+      } catch (err: any) {
+        const msg = String(err?.message || '').toLowerCase();
+        if (err?.code === 'failed-precondition' || msg.includes('index')) {
+          try {
+            const fallbackSnap = await getDocs(
+              query(collection(db, 'berita_acara'), orderBy('updated_at', 'desc'), limit(100))
+            );
+            const allBas = fallbackSnap.docs.map(formatDoc) as BeritaAcara[];
+            fallbackAllBaRef.current = allBas;
+            const matches = matchLinkedBasForKlaim(allBas, klaimId);
+            setLinkedBasForModal(matches);
+            setLinkedBaRenderTick((t) => t + 1);
+          } catch (fallbackErr) {
+            console.warn('Fallback linked BA query failed:', fallbackErr);
+            setLinkedBasForModal([]);
+          }
+        } else {
+          console.warn('Failed to load linked BAs for klaim:', err);
+          setLinkedBasForModal([]);
+        }
+      } finally {
+        setIsLoadingLinkedBas(false);
+      }
+    },
+    [dataBeritaAcara, matchLinkedBasForKlaim]
+  );
+
+  useEffect(() => {
+    if (!isModalOpen || !editingItem?.id) {
+      setLinkedBasForModal([]);
+      return;
+    }
+    void loadLinkedBasForKlaim(editingItem.id, false);
+  }, [isModalOpen, editingItem?.id, dataBeritaAcara, loadLinkedBasForKlaim]);
 
   const handleFileUpload = async (files: FileList | null) => {
     if (!files || files.length === 0) return;
@@ -1148,8 +1250,35 @@ const DataListKlaimView = forwardRef<DataListKlaimViewRef, DataListKlaimViewProp
                       className="hover:bg-[var(--bg-secondary)] transition-colors group cursor-pointer"
                       onClick={() => openEditModal(item)}
                     >
-                      <td className="px-4 py-2 truncate text-[var(--text-primary)] font-medium" style={{ maxWidth: colWidths.display_id }}>
-                        {item.display_id || '-'}
+                      <td className="px-4 py-2 text-[var(--text-primary)] font-medium" style={{ maxWidth: colWidths.display_id }}>
+                        <div className="truncate">{item.display_id || '-'}</div>
+                        {(() => {
+                          const linkedBas = getInMemoryLinkedBas(item.id);
+                          if (linkedBas.length === 0) return null;
+                          const primaryBa = linkedBas[0];
+                          return (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                if (linkedBas.length === 1 && onOpenBa) {
+                                  onOpenBa(primaryBa.id);
+                                } else {
+                                  openEditModal(item);
+                                }
+                              }}
+                              className="mt-0.5 inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-500/10 border border-emerald-500/30 text-emerald-700 dark:text-emerald-300 text-[10px] font-mono hover:bg-emerald-500/20 max-w-full truncate"
+                              title={linkedBas.map((b) => `${b.ba_number} (${b.status})`).join(', ')}
+                            >
+                              <FileText className="w-2.5 h-2.5 shrink-0" />
+                              <span className="truncate">
+                                {linkedBas.length === 1
+                                  ? primaryBa.ba_number
+                                  : `${linkedBas.length} BA`}
+                              </span>
+                            </button>
+                          );
+                        })()}
                       </td>
                       <td className="px-4 py-2 truncate" style={{ maxWidth: colWidths.status }} onClick={(e) => e.stopPropagation()}>
                          {updatingStatusId === item.id ? (
@@ -1656,6 +1785,96 @@ const DataListKlaimView = forwardRef<DataListKlaimViewRef, DataListKlaimViewProp
                 </div>
               </div>
               </>
+              )}
+
+              {/* Linked Berita Acara */}
+              {editingItem && (
+                <div className="mt-8">
+                  <div className="flex items-center justify-between gap-2 mb-3">
+                    <h3 className="text-sm font-bold text-[var(--text-primary)] flex items-center gap-2 uppercase">
+                      <FileText className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+                      Berita Acara (BA) Tertaut ({linkedBasForModal.length})
+                    </h3>
+                    {dataBeritaAcara.length === 0 && (
+                      <button
+                        type="button"
+                        onClick={() => void loadLinkedBasForKlaim(editingItem.id, true)}
+                        disabled={isLoadingLinkedBas}
+                        className="inline-flex items-center gap-1 text-xs text-[var(--text-muted)] hover:text-[var(--text-primary)] disabled:opacity-50"
+                        title="Periksa ulang daftar BA tertaut"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${isLoadingLinkedBas ? 'animate-spin' : ''}`} />
+                        Refresh
+                      </button>
+                    )}
+                  </div>
+
+                  {isLoadingLinkedBas ? (
+                    <div className="p-3 rounded-lg border border-[var(--border-color)] bg-[var(--bg-body)] text-xs text-[var(--text-muted)] flex items-center gap-2">
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      Memeriksa Berita Acara tertaut...
+                    </div>
+                  ) : linkedBasForModal.length === 0 ? (
+                    <div className="p-3 rounded-lg border border-dashed border-[var(--border-color)] bg-[var(--bg-body)] text-xs text-[var(--text-muted)]">
+                      Belum ada Berita Acara yang tertaut dengan klaim ini.
+                    </div>
+                  ) : (
+                    <div className="space-y-2">
+                      {linkedBasForModal.map((ba) => {
+                        const regSigners = (ba.signers || []).filter((s) => Boolean(s.user_email));
+                        const signedCount = regSigners.filter((s) => Boolean(s.signed_at)).length;
+                        const statusStyle =
+                          ba.status === 'FINAL'
+                            ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30'
+                            : ba.status === 'VOID'
+                            ? 'bg-red-500/15 text-red-700 dark:text-red-300 border-red-500/30'
+                            : ba.status === 'REVISION_REQUESTED'
+                            ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30'
+                            : 'bg-blue-500/15 text-blue-700 dark:text-blue-300 border-blue-500/30';
+
+                        return (
+                          <div
+                            key={ba.id}
+                            className="flex items-center justify-between gap-3 p-3 rounded-lg border border-[var(--border-color)] bg-[var(--bg-body)] hover:border-[var(--border-focus)] transition-colors"
+                          >
+                            <div className="min-w-0">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="font-mono text-xs font-bold text-[var(--text-primary)]">
+                                  {ba.ba_number}
+                                </span>
+                                <span
+                                  className={`px-1.5 py-0.5 rounded text-[10px] font-semibold border ${statusStyle}`}
+                                >
+                                  {ba.status}
+                                </span>
+                                {regSigners.length > 0 && (
+                                  <span className="text-[11px] text-[var(--text-muted)]">
+                                    • {signedCount}/{regSigners.length} TTD
+                                  </span>
+                                )}
+                              </div>
+                              <p className="text-xs text-[var(--text-secondary)] truncate mt-0.5">
+                                {ba.subject_name} — {ba.external_party_name} ({ba.period_label})
+                              </p>
+                            </div>
+                            {onOpenBa && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setIsModalOpen(false);
+                                  onOpenBa(ba.id);
+                                }}
+                                className="shrink-0 inline-flex items-center gap-1 px-2.5 py-1.5 rounded border border-[var(--border-color)] bg-[var(--bg-surface)] hover:bg-[var(--bg-secondary)] text-xs font-medium text-[var(--accent-color)] transition-colors"
+                              >
+                                Buka BA <ExternalLink className="w-3 h-3" />
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
               )}
 
               {/* Activity Log */}
